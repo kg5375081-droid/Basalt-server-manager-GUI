@@ -2,6 +2,10 @@
 
 A native Windows desktop app for managing a local [Basalt](https://github.com) inference engine installation: start/stop the server, pick models, edit settings, and watch resources — all from one dark-themed window. Built with **Rust** and [GPUI](https://github.com/zed-industries/gpui).
 
+![Dashboard](assets/dashboard.png)
+
+Downloads for Windows x64 are on the [releases page](../../releases).
+
 ## Features
 
 - **Server control** — start, stop, and restart the Basalt server; auto-detects an already-running instance on the configured port. Confirmation dialogs for destructive actions.
