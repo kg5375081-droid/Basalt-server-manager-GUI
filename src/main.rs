@@ -2294,6 +2294,29 @@ fn btn_s(
         .into_any_element()
 }
 
+#[cfg(windows)]
+mod win_max {
+    //! 시작 시 1회 자체 최대화. gpui 0.2.2 는 maximize 공개 API 가 없어
+    //! 타이틀로 hwnd 를 찾아 SW_MAXIMIZE 를 보낸다(타이틀바 최대화 버튼과 동일 경로라
+    //! PMv2/DPI 처리도 gpui 윈도우 프로시저를 그대로 지난다).
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class: *const u16, window: *const u16) -> isize;
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+    }
+    pub fn maximize_once(title: &str) {
+        let w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        for _ in 0..25 {
+            let h = unsafe { FindWindowW(std::ptr::null(), w.as_ptr()) };
+            if h != 0 {
+                unsafe { ShowWindow(h, 3) }; // SW_MAXIMIZE
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
 fn main() {
     Application::new().run(|cx: &mut App| {
         let dash = cx.new(|cx| Dash::new(cx));
@@ -2320,6 +2343,10 @@ fn main() {
             move |_window: &mut Window, _cx| dash.clone(),
         )
         .ok();
+        // 창이 뜨면 최대화로 전환(사용자 모니터를 가득 채움; 축소/이동은 자유).
+        std::mem::forget(cx.spawn(async move |_cx: &mut AsyncApp| {
+            win_max::maximize_once("Basalt 서버 관리자 v1.1");
+        }));
         // Task 핸들 드롭 취소 방지를 위해 영구 보유 (앱 생명주기 = 루프 생명주기)
         std::mem::forget(cx.spawn(async move |cx: &mut AsyncApp| {
             loop {
