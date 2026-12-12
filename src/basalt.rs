@@ -467,7 +467,9 @@ pub fn is_corrupted(paths: &Paths) -> bool {
 /// 남긴 파일명을 돌려준다 (파일이 없었으면 빈 문자열).
 pub fn recover_corrupted(paths: &Paths, content: &Value) -> Result<String, String> {
     if !is_corrupted(paths) {
-        return Err("설정 파일이 파손된 상태가 아니에요 — 긴급 복구는 읽을 수 없는 파일에만 씁니다.".into());
+        return Err(
+            "설정 파일이 파손된 상태가 아니에요 — 긴급 복구는 읽을 수 없는 파일에만 씁니다.".into(),
+        );
     }
     let text = serde_json::to_string_pretty(content).map_err(|e| e.to_string())? + "\n";
     let mut kept = String::new();
@@ -854,17 +856,23 @@ pub fn restore_backup(paths: &Paths, current: &Value, backup: &Path) -> Result<(
         || !parsed
             .get("models")
             .and_then(Value::as_array)
-            .is_some_and(|a| a.iter().all(|m| m["model"].as_str().is_some_and(|p| !p.trim().is_empty())))
+            .is_some_and(|a| {
+                a.iter()
+                    .all(|m| m["model"].as_str().is_some_and(|p| !p.trim().is_empty()))
+            })
     {
         return Err("백업이 지원하는 설정 구조(v2)가 아니에요.".into());
     }
     if paths.config.exists() {
-        let bak = paths
-            .base
-            .join(format!("basalt_config.json.bak-gui-{}-pre-restore", stamp()));
+        let bak = paths.base.join(format!(
+            "basalt_config.json.bak-gui-{}-pre-restore",
+            stamp()
+        ));
         let _ = fs::copy(&paths.config, &bak);
     }
-    let tmp = paths.base.join(format!(".basalt_config.{}.tmp", std::process::id()));
+    let tmp = paths
+        .base
+        .join(format!(".basalt_config.{}.tmp", std::process::id()));
     let body = serde_json::to_string_pretty(&parsed).map_err(|e| e.to_string())?;
     fs::write(&tmp, body.as_bytes()).map_err(|e| e.to_string())?;
     fs::rename(&tmp, &paths.config).map_err(|e| {

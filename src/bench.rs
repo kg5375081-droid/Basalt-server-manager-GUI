@@ -1,4 +1,4 @@
-//! v1.2 3단계: 로컬 실측량(basalt-probe / basalt-bench) · 결과 비교 · 최적화 제안 · 마지막 정상 복귀.
+//! v1.2 3단계: 로컬 측정(basalt-probe / basalt-bench) · 결과 비교 · 최적화 제안 · 마지막 정상 복귀.
 //!
 //! 지원 근거 (설치본 문서만 참조 — 읽기 전용):
 //!   docs/probe.md            — probe 동작과 옵션 (--model/--engine/--fixtures/--logs/--gpu/
@@ -14,7 +14,7 @@
 //!   - 문서에 있는 인수만 허용한다(화이트리스트). 모르는 인수는 거부하고 근거를 보여준다.
 //!   - 문서에 정의된 측정만 해석한다. 해석 실패는 원시 로그만 남기고 수치를 만들지 않는다.
 //!   - 취소·타임아웃은 이 GUI가 방금 만든 프로세스만 겨냥한다(자기 자식 트리만 종료).
-//!   - 서버 실행 중이면 실측량을 막고, 대신 자동으로 서버를 종료하지는 않는다(사용자 직접 중지 안내).
+//!   - 서버 실행 중이면 측정을 막고, 대신 자동으로 서버를 종료하지는 않는다(사용자 직접 중지 안내).
 //!   - 자동 최적화는 probe가 제안한 엔진 플래그만 후보로 삼고, 변경 전후 확인 후 '설정 저장' 전까지
 //!     편집 초안에만 반영한다. probe가 "비교만 하고 절대 쓰지 않는다"고 명시한
 //!     expert-profile-save는 자동 적용 대상에서 제외한다 (docs/probe.md).
@@ -47,15 +47,15 @@ const NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Arg {
-    None,           // 값 없는 플래그
-    Int,            // 정수 0..=1_000_000_000
-    Ratio,          // 0.0~1.0 실수
-    Kv,             // int8 | fp8 | fp16
-    Path,           // 파일 경로 (제어문자만 거부)
+    None,  // 값 없는 플래그
+    Int,   // 정수 0..=1_000_000_000
+    Ratio, // 0.0~1.0 실수
+    Kv,    // int8 | fp8 | fp16
+    Path,  // 파일 경로 (제어문자만 거부)
 }
 
 /// `--` 이후 엔진에 넘길 수 있는 플래그 (docs/configuration/index.md · docs/probe.md 근거).
-/// api-key는 실측량 경로로 비밀을 지나가게 하지 않으러 일부러 없다.
+/// api-key는 측정 경로로 비밀을 지나가게 하지 않으러 일부러 없다.
 const ENGINE_FLAGS: &[(&str, Arg)] = &[
     ("kv", Arg::Kv),
     ("max-context", Arg::Int),
@@ -126,7 +126,9 @@ pub fn validate_engine_flags(input: &str) -> Result<Vec<String>, String> {
             ));
         };
         let take_value = |want: &str| -> Result<String, String> {
-            let v = *toks.get(i + 1).ok_or_else(|| format!("--{name} 뒤에 {want} 값이 필요해요"))?;
+            let v = *toks
+                .get(i + 1)
+                .ok_or_else(|| format!("--{name} 뒤에 {want} 값이 필요해요"))?;
             if !clean_token(v) {
                 return Err(format!("--{name} 값이 잘못됐어요: {v}"));
             }
@@ -187,7 +189,9 @@ fn validate_gpu_list(s: &str) -> Result<Option<String>, String> {
     if s == "all" {
         return Ok(Some("all".into()));
     }
-    if s.split(',').all(|p| !p.trim().is_empty() && p.trim().chars().all(|c| c.is_ascii_digit())) {
+    if s.split(',')
+        .all(|p| !p.trim().is_empty() && p.trim().chars().all(|c| c.is_ascii_digit()))
+    {
         return Ok(Some(
             s.split(',').map(|p| p.trim()).collect::<Vec<_>>().join(","),
         ));
@@ -202,11 +206,14 @@ fn validate_gpu_mode(s: &str) -> Result<Option<String>, String> {
     }
     match s {
         "peer" | "split" => Ok(Some(s.into())),
-        _ => Err("'--gpu-mode'는 peer 또는 split만 있어요 (엔진이 자동으로 고르게 둘 수도 있어요)".into()),
+        _ => Err(
+            "'--gpu-mode'는 peer 또는 split만 있어요 (엔진이 자동으로 고르게 둘 수도 있어요)"
+                .into(),
+        ),
     }
 }
 
-/// 실측량 실행 계획. 인수 배열로만 만들어지며 셸 문자열은 어디에도 존재하지 않는다.
+/// 측정 실행 계획. 인수 배열로만 만들어지며 셸 문자열은 어디에도 존재하지 않는다.
 #[derive(Clone, Debug)]
 pub struct Job {
     pub tool: String,
@@ -235,16 +242,26 @@ pub fn validate_job(
     flags: &str,
     timeout: &str,
 ) -> Result<Job, String> {
+    if !matches!(tool, TOOL_PROBE | TOOL_BENCH) {
+        return Err("지원하지 않는 측정 도구입니다.".into());
+    }
     if model_rel.trim().is_empty() {
         return Err("모델 목록이 비어 있어요 — 측정할 팩을 먼저 설정에 올려주세요".into());
     }
-    let bin = paths.exe.parent().map(Path::to_path_buf).unwrap_or_else(|| paths.base.join("bin"));
-    let exe_name = if tool == TOOL_PROBE { "basalt-probe.exe" } else { "basalt-bench.exe" };
+    let bin = paths
+        .exe
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| paths.base.join("bin"));
+    let exe_name = if tool == TOOL_PROBE {
+        "basalt-probe.exe"
+    } else {
+        "basalt-bench.exe"
+    };
     let exe = bin.join(exe_name);
     if !exe.is_file() {
         return Err(if tool == TOOL_PROBE {
-            "이 설치에 basalt-probe가 없어요 — probe는 이후 엔진 릴리스에서 제거됐어요 (0.7.3 체인지로그). bench로 측정하세요."
-                .into()
+            "basalt-probe를 찾지 못했습니다. 설치 경로를 확인하거나 bench를 선택하세요.".into()
         } else {
             format!("{} 를 찾을 수 없어요 (엔진 설치 확인)", exe.display())
         });
@@ -265,7 +282,10 @@ pub fn validate_job(
         base.join(mp)
     };
     if !model_abs.is_file() {
-        return Err(format!("모델 파일을 찾을 수 없어요: {}", model_abs.display()));
+        return Err(format!(
+            "모델 파일을 찾을 수 없어요: {}",
+            model_abs.display()
+        ));
     }
     let gpu = validate_gpu_list(gpu)?;
     let gpu_mode = validate_gpu_mode(gpu_mode)?;
@@ -338,7 +358,7 @@ pub fn build_args(job: &Job) -> Vec<String> {
     a
 }
 
-/// 서버가 살아있거나 GUI 작업이 돌고 있으면 실측량을 막는다.
+/// 서버가 살아있거나 GUI 작업이 돌고 있으면 측정을 막는다.
 /// 절대 자동으로 서버를 내리지 않는다 — 중지 판단은 사용자 몫이다.
 pub fn guard_server_busy(up: bool, gui_busy: bool) -> Result<(), String> {
     if gui_busy {
@@ -372,9 +392,7 @@ pub struct Parsed {
 impl Parsed {
     /// 해석된 게 하나도 없으면 원시 로그만 남긴다 (수치를 만들지 않는다).
     pub fn raw_only(&self) -> bool {
-        self.engine_version.is_none()
-            && self.metrics.is_empty()
-            && self.suggestions.is_empty()
+        self.metrics.is_empty() && self.suggestions.is_empty()
     }
 }
 
@@ -388,32 +406,22 @@ pub struct Suggestion {
 
 /// 한 줄에서 `--플래그 값` 형태를 경계 검사와 함께 찾는다.
 fn find_flag_value(line: &str, flag: &str) -> Option<String> {
-    let bytes: Vec<char> = line.chars().collect();
-    let fb: Vec<char> = flag.chars().collect();
-    let mut start = 0usize;
-    'occ: while let Some(rel) = line[start..].find(flag) {
-        let idx = start + rel;
-        start = idx + fb.len();
-        // 앞 경계: 문자·하이픈·언더스코어면 더 긴 이름의 일부다.
-        if idx > 0 {
-            let before = bytes[idx - 1];
-            if before.is_alphanumeric() || before == '-' || before == '_' {
-                continue 'occ;
-            }
-        }
-        let rest: String = bytes[idx + fb.len()..].iter().collect();
-        let trimmed = rest.trim_start();
-        if trimmed.len() == rest.len() {
-            continue 'occ; // 플래그 바로 뒤에 공백이 없으면 이름 일부
-        }
-        let val: String = trimmed
+    for (i, _) in line.match_indices(flag) {
+        if line[..i]
             .chars()
-            .take_while(|c| !c.is_whitespace())
-            .collect();
-        if val.is_empty() || val.starts_with('-') || val.chars().any(|c| c.is_control()) {
-            continue 'occ;
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        {
+            continue;
         }
-        return Some(val);
+        let rest = &line[i + flag.len()..];
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let value = rest.split_whitespace().next()?;
+        if !value.starts_with('-') && !value.chars().any(char::is_control) {
+            return Some(value.to_string());
+        }
     }
     None
 }
@@ -442,20 +450,18 @@ fn version_from_line(line: &str) -> Option<String> {
 pub fn parse_lines(lines: &[String]) -> Parsed {
     let mut p = Parsed::default();
     let mut metric_map: BTreeMap<String, usize> = BTreeMap::new();
-    let push_metric = |p: &mut Parsed,
-                       metric_map: &mut BTreeMap<String, usize>,
-                       k: String,
-                       v: f64| {
-        if !v.is_finite() {
-            return;
-        }
-        if let Some(&i) = metric_map.get(&k) {
-            p.metrics[i].1 = v; // 같은 키는 마지막 값
-        } else {
-            metric_map.insert(k.clone(), p.metrics.len());
-            p.metrics.push((k, v));
-        }
-    };
+    let push_metric =
+        |p: &mut Parsed, metric_map: &mut BTreeMap<String, usize>, k: String, v: f64| {
+            if !v.is_finite() {
+                return;
+            }
+            if let Some(&i) = metric_map.get(&k) {
+                p.metrics[i].1 = v; // 같은 키는 마지막 값
+            } else {
+                metric_map.insert(k.clone(), p.metrics.len());
+                p.metrics.push((k, v));
+            }
+        };
     const ROW_NUMS: &[&str] = &[
         "decode_tps",
         "decode_conv_tps",
@@ -465,11 +471,77 @@ pub fn parse_lines(lines: &[String]) -> Parsed {
         "tok_per_s",
         "prefill_tok_s",
     ];
+    let mut summary_table = false;
+    let mut table_rows = BTreeMap::new();
+    let mut runs = 0;
     for raw in lines {
         let line = raw.trim();
         if line.is_empty() {
             continue;
         }
+        if let Some(build) = line
+            .strip_prefix("basalt-bench")
+            .map(str::trim)
+            .and_then(|s| s.strip_prefix("build "))
+            .and_then(|s| s.split_whitespace().next())
+        {
+            if build.len() >= 7 && build.chars().all(|c| c.is_ascii_hexdigit()) {
+                p.engine_version = Some(format!("build {build}"));
+            }
+        }
+        let cols: Vec<_> = line.split_whitespace().collect();
+        if cols.first() == Some(&"run") && cols.len() >= 5 {
+            if let Ok(run) = cols[1].parse::<usize>() {
+                runs = runs.max(run);
+                if cols[2].starts_with("pp")
+                    && cols.len() >= 8
+                    && cols[4] == "tokens,"
+                    && cols[6] == "t/s"
+                    && cols[7] == "engine,"
+                {
+                    if let Ok(v) = cols[5].parse::<f64>() {
+                        push_metric(&mut p, &mut metric_map, "prefill_tok_s".into(), v);
+                    }
+                    if cols.get(9) == Some(&"t/s") && cols.get(10) == Some(&"wall") {
+                        if let Ok(v) = cols[8].parse::<f64>() {
+                            push_metric(&mut p, &mut metric_map, "prefill_wall_tps".into(), v);
+                        }
+                    }
+                } else if matches!(cols[2], "conv" | "struct" | "prose")
+                    && cols[4].trim_end_matches(',') == "tok/s"
+                {
+                    if let Ok(v) = cols[3].parse::<f64>() {
+                        push_metric(
+                            &mut p,
+                            &mut metric_map,
+                            format!("decode_{}_tps", cols[2]),
+                            v,
+                        );
+                    }
+                }
+            }
+        }
+        if line.starts_with('|') {
+            let cells: Vec<_> = line.trim_matches('|').split('|').map(str::trim).collect();
+            if cells.first() == Some(&"test") {
+                summary_table = cells.get(1) == Some(&"t/s");
+                continue;
+            }
+            if summary_table && cells.len() >= 2 {
+                let key = match cells[0] {
+                    "tg conv" => "decode_conv_tps",
+                    "tg struct" => "decode_struct_tps",
+                    "tg prose" => "decode_prose_tps",
+                    pp if pp.starts_with("pp") && pp[2..].parse::<u64>().is_ok() => "prefill_tok_s",
+                    _ => continue,
+                };
+                if let Ok(v) = cells[1].parse::<f64>() {
+                    table_rows.insert(key.to_string(), v);
+                }
+            }
+            continue;
+        }
+        summary_table = false;
         // 1) bench row: 한 줄 JSON 객체 (community row의 측정 필드만 인정)
         if line.starts_with('{') && line.ends_with('}') {
             if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(line) {
@@ -514,6 +586,13 @@ pub fn parse_lines(lines: &[String]) -> Parsed {
             continue;
         }
         // 3) probe 제안값 (--pool-workers N 등 — 문서에 정의된 제안 플래그)
+        let lower = line.to_ascii_lowercase();
+        if !["suggest", "recommend", "제안", "추천"]
+            .iter()
+            .any(|word| lower.contains(word))
+        {
+            continue;
+        }
         for (key, kind) in SUGG_KEYS {
             if p.suggestions.iter().any(|s| s.key == *key) {
                 continue;
@@ -523,7 +602,10 @@ pub fn parse_lines(lines: &[String]) -> Parsed {
             };
             let ok = match kind {
                 Arg::Int => val.parse::<u64>().is_ok(),
-                Arg::Ratio => val.parse::<f64>().map(|f| (0.0..=1.0).contains(&f)).unwrap_or(false),
+                Arg::Ratio => val
+                    .parse::<f64>()
+                    .map(|f| (0.0..=1.0).contains(&f))
+                    .unwrap_or(false),
                 _ => false,
             };
             if ok {
@@ -541,6 +623,13 @@ pub fn parse_lines(lines: &[String]) -> Parsed {
             }
         }
     }
+    // One run has more precision than the rounded table. For repeats use the tool's summary.
+    for (key, v) in table_rows {
+        if runs > 1 || !metric_map.contains_key(&key) {
+            push_metric(&mut p, &mut metric_map, key, v);
+        }
+    }
+
     p
 }
 
@@ -612,7 +701,7 @@ fn kill_tree(pid: u32) {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         c.creation_flags(NO_WINDOW);
-        let _ = c.spawn();
+        let _ = c.status();
     }
     #[cfg(not(windows))]
     {
@@ -684,8 +773,14 @@ pub fn start_process(
         let (ltx, lrx) = channel::<String>();
         {
             use std::io::Read;
-            let out = child.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>);
-            let err = child.stderr.take().map(|o| Box::new(o) as Box<dyn Read + Send>);
+            let out = child
+                .stdout
+                .take()
+                .map(|o| Box::new(o) as Box<dyn Read + Send>);
+            let err = child
+                .stderr
+                .take()
+                .map(|o| Box::new(o) as Box<dyn Read + Send>);
             let t1 = ltx.clone();
             thread::spawn(move || pipe_reader(out, t1));
             thread::spawn(move || pipe_reader(err, ltx));
@@ -708,19 +803,15 @@ pub fn start_process(
                 let _ = tx.send(Event::Lines(std::mem::take(&mut unsent)));
                 last_flush = Instant::now();
             }
-            if outcome.is_none() && c2.load(Ordering::Relaxed) {
-                kill_tree(pid);
-                outcome = Some(Outcome::Cancelled);
-            }
-            if outcome.is_none() && t0.elapsed() >= deadline {
-                kill_tree(pid);
-                outcome = Some(Outcome::Timeout);
-            }
             match child.try_wait() {
                 Ok(Some(st)) => {
                     exit = st.code();
                     if outcome.is_none() {
-                        outcome = Some(if exit == Some(0) { Outcome::Ok } else { Outcome::Fail });
+                        outcome = Some(if exit == Some(0) {
+                            Outcome::Ok
+                        } else {
+                            Outcome::Fail
+                        });
                     }
                     break;
                 }
@@ -730,6 +821,17 @@ pub fn start_process(
                         outcome = Some(Outcome::Fail);
                     }
                     break;
+                }
+            }
+            if outcome.is_none() && (c2.load(Ordering::Relaxed) || t0.elapsed() >= deadline) {
+                outcome = Some(if c2.load(Ordering::Relaxed) {
+                    Outcome::Cancelled
+                } else {
+                    Outcome::Timeout
+                });
+                kill_tree(pid);
+                if matches!(child.try_wait(), Ok(None)) {
+                    let _ = child.kill();
                 }
             }
             thread::sleep(Duration::from_millis(120));
@@ -743,9 +845,26 @@ pub fn start_process(
         if !unsent.is_empty() {
             let _ = tx.send(Event::Lines(std::mem::take(&mut unsent)));
         }
+        if let Some(dir) = args
+            .windows(2)
+            .find(|a| a[0] == "--logs")
+            .map(|a| Path::new(&a[1]))
+        {
+            let file = dir.join(format!("console-{}-{pid}.log", crate::basalt::stamp()));
+            if let Err(e) = fs::write(&file, acc.join("\n")) {
+                acc.push(format!("로그 파일 저장 실패 · {e}"));
+            }
+        }
         let parsed = parse_lines(&acc);
-        let raw_tail: Vec<String> =
-            acc.iter().rev().take(60).cloned().collect::<Vec<_>>().into_iter().rev().collect();
+        let raw_tail: Vec<String> = acc
+            .iter()
+            .rev()
+            .take(60)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
         let _ = tx.send(Event::Done(Box::new(RunResult {
             tool,
             outcome: outcome.unwrap_or(Outcome::Fail),
@@ -761,7 +880,32 @@ pub fn start_process(
     cancel
 }
 
-pub fn start(job: &Job, tx: Sender<Event>) -> Arc<AtomicBool> {
+pub fn device_key(spec: Option<&crate::hw::Spec>, gpu: &str) -> String {
+    let Some(hw) = spec else { return String::new() };
+    if hw.source != crate::hw::Source::Auto
+        || hw.cards.is_empty()
+        || hw.driver.is_none()
+        || hw.ram_total_gib.is_none()
+        || hw.threads.is_none()
+        || hw
+            .cards
+            .iter()
+            .any(|c| c.name.is_none() || c.total_gib.is_none() || c.cc.is_none())
+    {
+        return String::new();
+    }
+    let cards: Vec<_> = hw
+        .cards
+        .iter()
+        .map(|c| (&c.name, c.cc, c.total_gib))
+        .collect();
+    format!(
+        "hw1:{gpu}:{cards:?}:{:?}:{:?}:{:?}:{:?}",
+        hw.driver, hw.threads, hw.cores, hw.ram_total_gib
+    )
+}
+
+pub fn start(job: &Job, hardware: String, tx: Sender<Event>) -> Arc<AtomicBool> {
     if let Err(e) = fs::create_dir_all(&job.logs) {
         let _ = e; // 로그 폴더 생성 실패는 엔진이 다시 보고한다
     }
@@ -771,7 +915,7 @@ pub fn start(job: &Job, tx: Sender<Event>) -> Arc<AtomicBool> {
         build_args(job),
         job.timeout_s,
         job.model_name.clone(),
-        job.gpu.clone().unwrap_or_default(),
+        hardware,
         tx,
     )
 }
@@ -812,14 +956,50 @@ impl Entry {
             args: r.args.clone(),
             metrics: r.parsed.metrics.clone(),
             suggestions: r.parsed.suggestions.clone(),
-            raw_tail: r.raw_tail.iter().rev().take(40).cloned().collect::<Vec<_>>().into_iter().rev().collect(),
+            raw_tail: r
+                .raw_tail
+                .iter()
+                .rev()
+                .take(60)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect(),
         }
     }
     pub fn ok(&self) -> bool {
         self.status == "ok"
     }
     pub fn decode_summary(&self) -> Option<String> {
-        self.metrics.iter().find(|(k, _)| k == "decode_tps").map(|(_, v)| format!("{v:.1} t/s"))
+        let mut labels = Vec::new();
+        for (key, label) in [
+            ("decode_conv_tps", "대화"),
+            ("decode_struct_tps", "구조화"),
+            ("decode_prose_tps", "산문"),
+            ("decode_tps", "생성"),
+            ("decode_total_tps", "전체 생성"),
+            ("tok_per_s", "처리"),
+            ("prefill_tok_s", "입력"),
+            ("prefill_wall_tps", "입력(전체 시간)"),
+        ] {
+            if let Some((_, v)) = self.metrics.iter().find(|(k, _)| k == key) {
+                labels.push(format!("{label} {v:.1}"));
+            }
+        }
+        if !labels.is_empty() {
+            Some(format!("{} tok/s", labels.join("   ·   ")))
+        } else if !self.metrics.is_empty() {
+            Some(
+                self.metrics
+                    .iter()
+                    .map(|(k, v)| format!("{k} {v:.2}"))
+                    .collect::<Vec<_>>()
+                    .join("  ·  "),
+            )
+        } else {
+            None
+        }
     }
 }
 
@@ -847,7 +1027,12 @@ fn entry_from_json(v: &Value) -> Option<Entry> {
         quant: s("quant"),
         engine_version: s("engine_version"),
         gpu: s("gpu").unwrap_or_default(),
-        args: v.get("args")?.as_array()?.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        args: v
+            .get("args")?
+            .as_array()?
+            .iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect(),
         metrics: v
             .get("metrics")?
             .as_array()?
@@ -866,7 +1051,11 @@ fn entry_from_json(v: &Value) -> Option<Entry> {
                         Some(Suggestion {
                             key: s.get("key")?.as_str()?.to_string(),
                             value: s.get("value")?.as_str()?.to_string(),
-                            from: s.get("from").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            from: s
+                                .get("from")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string(),
                         })
                     })
                     .collect()
@@ -875,7 +1064,11 @@ fn entry_from_json(v: &Value) -> Option<Entry> {
         raw_tail: v
             .get("raw_tail")
             .and_then(|x| x.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default(),
     })
 }
@@ -883,9 +1076,25 @@ fn entry_from_json(v: &Value) -> Option<Entry> {
 /// 이력 파일 로드. 형상이 망가졌으면 `.corrupt-<id>`로 이름을 바꿔 원본을 보존하고
 /// 빈 목록으로 시작한다 (조용히 덮어써 잃는 일은 없다).
 pub fn load_history(path: &Path) -> Vec<Entry> {
-    let Ok(txt) = fs::read_to_string(path) else { return Vec::new() };
+    let Ok(txt) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
     match serde_json::from_str::<Value>(&txt) {
-        Ok(Value::Array(items)) => items.iter().filter_map(entry_from_json).collect(),
+        Ok(Value::Array(items)) => items
+            .iter()
+            .filter_map(entry_from_json)
+            .map(|mut e| {
+                if e.ok() && e.tool == TOOL_BENCH && e.metrics.is_empty() && !e.raw_tail.is_empty()
+                {
+                    let parsed = parse_lines(&e.raw_tail);
+                    e.metrics = parsed.metrics;
+                    if e.engine_version.is_none() {
+                        e.engine_version = parsed.engine_version;
+                    }
+                }
+                e
+            })
+            .collect(),
         _ => {
             let bad = path.with_extension(format!("corrupt-{}", std::process::id()));
             let _ = fs::rename(path, &bad);
@@ -932,15 +1141,12 @@ pub fn incomparable_reasons(a: &Entry, b: &Entry) -> Vec<String> {
         (Some(x), Some(y)) if x == y => {}
         _ => r.push("엔진 버전 기록이 다르거나 없어요".into()),
     }
-    let mut sa = a.args.clone();
-    let mut sb = b.args.clone();
-    sa.sort();
-    sb.sort();
-    if sa != sb {
+    // Keep flag/value pairs and their order intact.
+    if a.args != b.args {
         r.push("워크로드·인수가 달라요".into());
     }
-    if a.gpu != b.gpu {
-        r.push(format!("GPU 구성이 달라요 ('{}' vs '{}')", a.gpu, b.gpu));
+    if a.gpu != b.gpu || !a.gpu.starts_with("hw1:") {
+        r.push("하드웨어가 다르거나 사양 기록이 불완전합니다.".into());
     }
     r
 }
@@ -967,65 +1173,56 @@ pub fn diffs(a: &Entry, b: &Entry) -> Vec<(String, f64, f64, Option<f64>)> {
 // ---------------- 최적화 제안 적용 (확인 후에만) ----------------
 
 /// 제안의 변경 전후를 만든다 (확인 모달 표시용). 아직 아무것도 고치지 않는다.
-pub fn plan_suggestions(cfg: &Value, sugg: &[Suggestion]) -> Vec<(String, String, String)> {
-    let eng = cfg.get("engine").and_then(|v| v.as_object());
-    let mut out = Vec::new();
-    for s in sugg {
-        if !SUGG_KEYS.iter().any(|(k, _)| *k == s.key) {
-            continue;
-        }
-        let old = match eng.and_then(|e| e.get(&s.key)) {
-            Some(v) => match v {
-                Value::Number(n) => n.to_string(),
-                Value::Bool(b) => b.to_string(),
-                Value::String(t) => t.clone(),
-                _ => "다른 형태".into(),
-            },
-            None => "기본값".into(),
-        };
-        out.push((s.key.clone(), old, s.value.clone()));
-    }
-    out
-}
-
-/// 확인을 거친 제안을 편집 초안(cfg)에만 반영한다 ('설정 저장' 전까지 파일은 그대로).
-/// 화이트리스트 키만, 숫자 형태로 쓴다. expert-profile-save 등 목록에 없는 키는 넘긴다.
-pub fn apply_suggestions(cfg: &mut Value, sugg: &[Suggestion]) -> usize {
-    if !cfg.is_object() {
-        return 0;
-    }
-    let root = match cfg.as_object_mut() {
-        Some(r) => r,
-        None => return 0,
-    };
-    if !root.get("engine").map(|v| v.is_object()).unwrap_or(false) {
-        root.insert("engine".into(), json!({}));
-    }
-    let Some(eng) = root["engine"].as_object_mut() else { return 0 };
-    let mut n = 0;
+fn checked_suggestions(cfg: &Value, sugg: &[Suggestion]) -> Vec<(String, Value)> {
+    let mut result: Vec<(String, Value)> = Vec::new();
     for s in sugg {
         let Some(&(_, kind)) = SUGG_KEYS.iter().find(|(k, _)| *k == s.key) else {
-            continue; // 화이트리스트 밖(예: expert-profile-save)은 절대 쓰지 않는다
+            continue;
         };
-        match kind {
-            Arg::Int => {
-                if let Ok(v) = s.value.parse::<u64>() {
-                    eng.insert(s.key.clone(), json!(v));
-                    n += 1;
-                }
+        let value = match kind {
+            Arg::Int => s.value.parse::<u64>().ok().map(|v| json!(v)),
+            Arg::Ratio => s
+                .value
+                .parse::<f64>()
+                .ok()
+                .filter(|v| (0.0..=1.0).contains(v))
+                .map(|v| json!(v)),
+            _ => None,
+        };
+        if let Some(v) = value {
+            if !result.iter().any(|(k, _)| k == &s.key) {
+                result.push((s.key.clone(), v));
             }
-            Arg::Ratio => {
-                if let Ok(v) = s.value.parse::<f64>() {
-                    if v.is_finite() {
-                        eng.insert(s.key.clone(), json!(v));
-                        n += 1;
-                    }
-                }
-            }
-            _ => {}
         }
     }
-    n
+    result
+        .into_iter()
+        .filter(|(key, v)| cfg["engine"].get(key) != Some(v))
+        .collect()
+}
+
+pub fn plan_suggestions(cfg: &Value, sugg: &[Suggestion]) -> Vec<(String, String, String)> {
+    checked_suggestions(cfg, sugg)
+        .into_iter()
+        .map(|(key, value)| {
+            let old = cfg["engine"]
+                .get(&key)
+                .map(crate::presets::show_val)
+                .unwrap_or_else(|| "기본값".into());
+            (key, old, value.to_string())
+        })
+        .collect()
+}
+
+pub fn apply_suggestions(cfg: &mut Value, sugg: &[Suggestion]) -> usize {
+    if !cfg.is_object() || cfg.get("engine").is_some_and(|v| !v.is_object()) {
+        return 0;
+    }
+    let updates = checked_suggestions(cfg, sugg);
+    for (key, value) in &updates {
+        cfg["engine"][key] = value.clone();
+    }
+    updates.len()
 }
 
 // ---------------- 마지막 정상 설정 ----------------
@@ -1048,5 +1245,10 @@ impl LastGood {
 /// 표시용 시분초 (KST — basalt.rs의 stamp와 같은 관례: unix+9h).
 pub fn hm(at: f64) -> String {
     let secs = ((at as i64 + 9 * 3600) % 86_400 + 86_400) % 86_400;
-    format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
 }

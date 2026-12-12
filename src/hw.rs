@@ -1,6 +1,6 @@
 // ================== v1.2 2단계: 사양 감지 + 사전 검사 + 목적별 추천 ==================
 // 순수 로직(parse_manual / recommend / for_goal)은 테스트 가능. 감지(detect)는
-// kernel32/ntdll/nvml FFI만 사용(신규 패키지 없음) — 실패 항목은 0이 아니라 '확인 불가'.
+// Windows API 및 nvidia-smi만 사용(신규 패키지 없음) — 실패 항목은 0이 아니라 '확인 불가'.
 //
 // 근거 (읽기 전용 문서. 값이 바뀌면 이 표와 문구를 문서 기준으로 갱신한다):
 //   D:\Basalt\docs\models\models.json      — 모델별 maxGpus·input·maxContext·expertsInRam
@@ -16,7 +16,6 @@
 // 최소사양·성공 보장 문구 금지. 근거가 모순되면 보수적으로 제한·안내한다.
 
 use crate::presets::{Preset, KIND_DOC, KIND_NOW, KIND_PERSONAL};
-use std::ffi::c_void;
 
 // ---------------- 사양 표현 ----------------
 
@@ -41,7 +40,7 @@ pub struct Spec {
     pub ram_total_gib: Option<f64>,
     pub ram_free_gib: Option<f64>,
     pub driver: Option<String>,      // NVIDIA 드라이버 분기(예: "591.86")
-    pub cuda_driver: Option<String>, // 드라이버가 지원하는 CUDA(NVML) — 설치 런타임과 별개
+    pub cuda_driver: Option<String>, // 드라이버가 지원하는 CUDA(nvidia-smi) — 설치 런타임과 별개
     pub cuda_runtime: Vec<String>,   // PATH에서 찾은 cudart/cublas DLL 파일명
     pub runtime_scanned: bool,       // 이 PC PATH를 실제로 스캔했는지(수동 사양은 false)
     pub threads: Option<usize>,
@@ -71,7 +70,7 @@ pub struct Detect {
     pub spec: Spec, // source = Auto
     pub os: Option<String>,
     pub os_x64: Option<bool>,
-    pub gpu_api: Option<String>, // "NVML" 또는 확인 불가(None)
+    pub gpu_api: Option<String>, // "nvidia-smi" 또는 확인 불가(None)
     pub at: f64,
 }
 
@@ -87,22 +86,130 @@ pub struct ModelCap {
     pub image: bool, // input에 image 포함
     pub experts_in_ram: bool,
     pub sm89_peer: bool, // -DPEER_ADA=ON 빌드에서 peer sm_89 허용(공식 패키지 아님)
-    pub max_ctx_k: u64, // docs maxContext (K 단위)
+    pub max_ctx_k: u64,  // docs maxContext (K 단위)
 }
 
 pub const MODEL_CAPS: &[ModelCap] = &[
-    ModelCap { family: "Qwen3.8-Flash-Next", max_gpus: 8, peer_cards: 4, split_cards: 8, image: true, experts_in_ram: true, sm89_peer: true, max_ctx_k: 256 },
-    ModelCap { family: "DeepSeek-V4.1-Flash", max_gpus: 5, peer_cards: 5, split_cards: 2, image: true, experts_in_ram: true, sm89_peer: true, max_ctx_k: 1024 },
-    ModelCap { family: "Qwen3.8-27B", max_gpus: 8, peer_cards: 2, split_cards: 8, image: true, experts_in_ram: false, sm89_peer: false, max_ctx_k: 256 },
-    ModelCap { family: "Qwen4-35B-A3B", max_gpus: 1, peer_cards: 0, split_cards: 0, image: true, experts_in_ram: true, sm89_peer: false, max_ctx_k: 1024 },
-    ModelCap { family: "Qwen3.6-35B-A3B", max_gpus: 1, peer_cards: 0, split_cards: 0, image: true, experts_in_ram: false, sm89_peer: false, max_ctx_k: 256 },
-    ModelCap { family: "Hy4-flash", max_gpus: 4, peer_cards: 4, split_cards: 2, image: true, experts_in_ram: true, sm89_peer: true, max_ctx_k: 1024 },
-    ModelCap { family: "Inkling-2-Mini", max_gpus: 2, peer_cards: 2, split_cards: 2, image: true, experts_in_ram: true, sm89_peer: false, max_ctx_k: 1024 },
-    ModelCap { family: "ERNIE-5.5-Flash", max_gpus: 4, peer_cards: 4, split_cards: 2, image: false, experts_in_ram: true, sm89_peer: false, max_ctx_k: 1024 },
-    ModelCap { family: "Gemma-4-26B-A4B", max_gpus: 1, peer_cards: 0, split_cards: 0, image: true, experts_in_ram: true, sm89_peer: false, max_ctx_k: 256 },
-    ModelCap { family: "Gemma-4-31B", max_gpus: 1, peer_cards: 0, split_cards: 0, image: true, experts_in_ram: false, sm89_peer: false, max_ctx_k: 256 },
-    ModelCap { family: "Gemma-4-12B", max_gpus: 1, peer_cards: 0, split_cards: 0, image: false, experts_in_ram: false, sm89_peer: false, max_ctx_k: 256 },
-    ModelCap { family: "GLM-5.3-Flash", max_gpus: 2, peer_cards: 2, split_cards: 0, image: false, experts_in_ram: true, sm89_peer: true, max_ctx_k: 1024 },
+    ModelCap {
+        family: "Qwen3.8-Flash-Next",
+        max_gpus: 8,
+        peer_cards: 4,
+        split_cards: 8,
+        image: true,
+        experts_in_ram: true,
+        sm89_peer: true,
+        max_ctx_k: 256,
+    },
+    ModelCap {
+        family: "DeepSeek-V4.1-Flash",
+        max_gpus: 5,
+        peer_cards: 5,
+        split_cards: 2,
+        image: true,
+        experts_in_ram: true,
+        sm89_peer: true,
+        max_ctx_k: 1024,
+    },
+    ModelCap {
+        family: "Qwen3.8-27B",
+        max_gpus: 8,
+        peer_cards: 2,
+        split_cards: 8,
+        image: true,
+        experts_in_ram: false,
+        sm89_peer: false,
+        max_ctx_k: 256,
+    },
+    ModelCap {
+        family: "Qwen4-35B-A3B",
+        max_gpus: 1,
+        peer_cards: 0,
+        split_cards: 0,
+        image: true,
+        experts_in_ram: true,
+        sm89_peer: false,
+        max_ctx_k: 1024,
+    },
+    ModelCap {
+        family: "Qwen3.6-35B-A3B",
+        max_gpus: 1,
+        peer_cards: 0,
+        split_cards: 0,
+        image: true,
+        experts_in_ram: false,
+        sm89_peer: false,
+        max_ctx_k: 256,
+    },
+    ModelCap {
+        family: "Hy4-flash",
+        max_gpus: 4,
+        peer_cards: 4,
+        split_cards: 2,
+        image: true,
+        experts_in_ram: true,
+        sm89_peer: true,
+        max_ctx_k: 1024,
+    },
+    ModelCap {
+        family: "Inkling-2-Mini",
+        max_gpus: 2,
+        peer_cards: 2,
+        split_cards: 2,
+        image: true,
+        experts_in_ram: true,
+        sm89_peer: false,
+        max_ctx_k: 1024,
+    },
+    ModelCap {
+        family: "ERNIE-5.5-Flash",
+        max_gpus: 4,
+        peer_cards: 4,
+        split_cards: 2,
+        image: false,
+        experts_in_ram: true,
+        sm89_peer: false,
+        max_ctx_k: 1024,
+    },
+    ModelCap {
+        family: "Gemma-4-26B-A4B",
+        max_gpus: 1,
+        peer_cards: 0,
+        split_cards: 0,
+        image: true,
+        experts_in_ram: true,
+        sm89_peer: false,
+        max_ctx_k: 256,
+    },
+    ModelCap {
+        family: "Gemma-4-31B",
+        max_gpus: 1,
+        peer_cards: 0,
+        split_cards: 0,
+        image: true,
+        experts_in_ram: false,
+        sm89_peer: false,
+        max_ctx_k: 256,
+    },
+    ModelCap {
+        family: "Gemma-4-12B",
+        max_gpus: 1,
+        peer_cards: 0,
+        split_cards: 0,
+        image: false,
+        experts_in_ram: false,
+        sm89_peer: false,
+        max_ctx_k: 256,
+    },
+    ModelCap {
+        family: "GLM-5.3-Flash",
+        max_gpus: 2,
+        peer_cards: 2,
+        split_cards: 0,
+        image: false,
+        experts_in_ram: true,
+        sm89_peer: true,
+        max_ctx_k: 1024,
+    },
 ];
 
 pub fn cap_for(family: &str) -> Option<&'static ModelCap> {
@@ -113,9 +220,9 @@ pub fn cap_for(family: &str) -> Option<&'static ModelCap> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fit {
-    Ok,    // 확인된 근거상 호환
-    Warn,  // 후보이긴 하나 확인이 필요한 조건이 있음
-    No,    // 근거상 제외
+    Ok,   // 확인된 근거상 호환
+    Warn, // 후보이긴 하나 확인이 필요한 조건이 있음
+    No,   // 근거상 제외
 }
 
 #[derive(Clone, Debug)]
@@ -140,14 +247,17 @@ pub fn check_preset(p: &Preset, spec: &Spec) -> Verdict {
     let mut warn: Vec<String> = Vec::new();
 
     if spec.source == Source::Manual {
-        warn.push("수동 입력 사양 기준 — 이 PC에서 검증되지 않았고 이 PC 설정에 자동 적용되지 않습니다".into());
+        warn.push(
+            "수동 입력 사양 기준 — 이 PC에서 검증되지 않았고 이 PC 설정에 자동 적용되지 않습니다"
+                .into(),
+        );
     }
 
     let cap = cap_for(&p.family);
     match cap {
         None => block.push(format!(
             "미확인 모델 — '{}'가 docs/models/models.json에 없어 호환 근거를 판단할 수 없습니다(보수적 제외)",
-            if p.family.is_empty() { "(패밀 없음)" } else { &p.family }
+            if p.family.is_empty() { "모델 정보 없음" } else { &p.family }
         )),
         Some(cap) => {
             // ---- 모드·카드 수 ----
@@ -192,13 +302,8 @@ pub fn check_preset(p: &Preset, spec: &Spec) -> Verdict {
                 } else if spec.cards.len() < need {
                     block.push(format!("GPU가 {}장 필요하지만 사양에 {}장만 있습니다", need, spec.cards.len()));
                 } else {
-                    // 주 카드: 목록 순서에서 첫 sm_120 카드. 없으면 첫 카드를 주 카드로 보되 판정.
-                    let main_idx = spec
-                        .cards
-                        .iter()
-                        .position(|c| c.cc == Some((12, 0)))
-                        .unwrap_or(0);
-                    let main = &spec.cards[main_idx];
+                    // Respect GPU order. Never substitute another card silently.
+                    let main = &spec.cards[0];
                     match main.cc {
                         Some((12, 0)) => {}
                         Some((12, 1)) => block.push("주 카드가 sm_121 — Arm64 빌드(RTX Spark) 전용이고 Windows x64 빌드는 거부합니다(docs/platforms.md)".into()),
@@ -211,24 +316,12 @@ pub fn check_preset(p: &Preset, spec: &Spec) -> Verdict {
                             main.name.as_deref().unwrap_or("이름 확인 불가")
                         )),
                     }
-                    // 나머지 카드는 용량 큰 순으로 peer/split에 배정
-                    let mut rest: Vec<&Card> =
-                        spec.cards.iter().enumerate().filter(|(i, _)| *i != main_idx).map(|(_, c)| c).collect();
-                    rest.sort_by(|a, b| {
-                        b.total_gib.unwrap_or(-1.0).partial_cmp(&a.total_gib.unwrap_or(-1.0)).unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    // 주 카드 요구량(p.gpus[0]) ↔ 주 카드
-                    if need >= 1 {
-                        check_card_pair("주 카드", p.gpus[0], main, &mut block, &mut warn);
-                    }
-                    let req_rest = &p.gpus[1..];
-                    if rest.len() < req_rest.len() {
-                        block.push(format!("추가 카드 {}장이 부족합니다", req_rest.len() - rest.len()));
-                    }
-                    for (i, req) in req_rest.iter().enumerate() {
-                        check_card_pair(&format!("{}번째 카드", i + 2), *req, rest[i], &mut block, &mut warn);
+                    check_card_pair("주 카드", p.gpus[0], main, spec.source, &mut block, &mut warn);
+                    let rest = &spec.cards[1..];
+                    for (i, req) in p.gpus[1..].iter().enumerate() {
+                        check_card_pair(&format!("{}번째 카드", i + 2), *req, &rest[i], spec.source, &mut block, &mut warn);
                         // 아키텍처: 이후 카드는 sm_120 필수(peer + 지원 모델만 sm_89 예외)
-                        let card = rest[i];
+                        let card = &rest[i];
                         match card.cc {
                             Some((12, 0)) => {}
                             Some((12, 1)) => block.push("이후 카드가 sm_121 — 아키텍처가 다른 카드 조합은 공식 빌드가 거부합니다(docs/configuration/gpus.md)".into()),
@@ -265,13 +358,13 @@ pub fn check_preset(p: &Preset, spec: &Spec) -> Verdict {
             // ---- RAM ----
             match p.ram {
                 None => warn.push(format!(
-                    "RAM 미지정 — 요구량 미확정입니다{}(README: 미지정은 요구 없음이 아님)",
+                    "RAM 미지정 — 요구량 미확정입니다{}(README: 사용할 팩의 요구량 확인 필요)",
                     if cap.experts_in_ram { " · 이 모델은 전문가 가중치를 RAM에 올리는 형태라 RAM 여유가 특히 중요합니다" } else { "" }
                 )),
                 Some(r) => match spec.ram_total_gib {
                     None => warn.push(format!("RAM 확인 불가 — 요구량 {} GiB를 판단할 수 없습니다", r)),
                     Some(t) => {
-                        if t + 0.01 < r as f64 {
+                        if t + (if spec.source == Source::Auto {0.5} else {0.01}) < r as f64 {
                             block.push(format!("RAM 부족 — 요구 {} GiB, 사양 {:.0} GiB", r, t));
                         } else if (t - r as f64) < 8.0 {
                             warn.push(format!("RAM 여유가 8 GiB 미만입니다(요구 {} GiB / 사양 {:.0} GiB) — 다른 프로그램을 닫는 것이 안전합니다", r, t));
@@ -286,13 +379,28 @@ pub fn check_preset(p: &Preset, spec: &Spec) -> Verdict {
     match spec.driver.as_deref() {
         None => warn.push("드라이버 버전 확인 불가 — R580 이상 조건을 판단할 수 없습니다".into()),
         Some(d) => match driver_branch(d) {
-            None => warn.push(format!("드라이버 버전 '{}'에서 분기 번호를 읽을 수 없습니다 — R580 이상 조건 확인 필요", d)),
-            Some(b) if b < 580 => block.push(format!("드라이버 R580 이상 필요(docs/platforms.md) — 발견: {}", d)),
+            None => warn.push(format!(
+                "드라이버 버전 '{}'에서 분기 번호를 읽을 수 없습니다 — R580 이상 조건 확인 필요",
+                d
+            )),
+            Some(b) if b < 580 => block.push(format!(
+                "드라이버 R580 이상 필요(docs/platforms.md) — 발견: {}",
+                d
+            )),
             Some(_) => {}
         },
     }
-    if spec.runtime_scanned && spec.cuda_runtime.iter().all(|f| !f.starts_with("cudart64_13")) {
-        if spec.cuda_runtime.iter().any(|f| f.starts_with("cudart64_12")) {
+    if spec.runtime_scanned
+        && spec
+            .cuda_runtime
+            .iter()
+            .all(|f| !f.starts_with("cudart64_13"))
+    {
+        if spec
+            .cuda_runtime
+            .iter()
+            .any(|f| f.starts_with("cudart64_12"))
+        {
             warn.push("PATH에서 CUDA 12 런타임만 발견 — Basalt 0.7은 CUDA 13 런타임이 필요합니다(없으면 0xC0000135로 종료)".into());
         } else {
             warn.push("PATH에서 CUDA 13 런타임(cudart64_13·cublas64_13) 발견 실패 — 없으면 엔진이 0xC0000135로 종료합니다".into());
@@ -304,7 +412,9 @@ pub fn check_preset(p: &Preset, spec: &Spec) -> Verdict {
         }
     }
     if p.kind == KIND_NOW {
-        warn.push("내장 '현재 설정'은 작성 당시 스냅샷입니다 — 실제 현재 설정과 다를 수 있어요".into());
+        warn.push(
+            "내장 '현재 설정'은 작성 당시 스냅샷입니다 — 실제 현재 설정과 다를 수 있어요".into(),
+        );
     }
 
     let fit = if !block.is_empty() {
@@ -320,19 +430,37 @@ pub fn check_preset(p: &Preset, spec: &Spec) -> Verdict {
 }
 
 /// 카드 1장 ↔ 요구량 GiB. 총합 합산 금지 — 이 카드 실제 용량과 직접 비교만 한다.
-fn check_card_pair(label: &str, req_gib: u64, card: &Card, block: &mut Vec<String>, warn: &mut Vec<String>) {
+fn check_card_pair(
+    label: &str,
+    req_gib: u64,
+    card: &Card,
+    source: Source,
+    block: &mut Vec<String>,
+    warn: &mut Vec<String>,
+) {
     match card.total_gib {
-        None => warn.push(format!("{} VRAM 확인 불가 — 요구 {} GiB 판단 불가", label, req_gib)),
+        None => warn.push(format!(
+            "{} VRAM 확인 불가 — 요구 {} GiB 판단 불가",
+            label, req_gib
+        )),
         Some(t) => {
-            if t + 0.01 < req_gib as f64 {
+            if t + (if source == Source::Auto { 0.5 } else { 0.01 }) < req_gib as f64 {
                 block.push(format!(
                     "{} VRAM 부족 — 요구 {} GiB, 실제 {:.0} GiB{}",
-                    label, req_gib, t,
-                    card.name.as_deref().map(|n| format!(" ({n})")).unwrap_or_default()
+                    label,
+                    req_gib,
+                    t,
+                    card.name
+                        .as_deref()
+                        .map(|n| format!(" ({n})"))
+                        .unwrap_or_default()
                 ));
-            } else if let Some(f) = card.free_gib {
+            } else if t + 0.01 < req_gib as f64 {
+                warn.push(format!("{label}는 {req_gib} GiB급입니다. 드라이버 보고 용량 {t:.2} GiB와 실제 사용 가능량을 확인하세요."));
+            }
+            if let Some(f) = card.free_gib {
                 if f + 0.01 < req_gib as f64 {
-                    warn.push(format!("{} 현재 여유 VRAM {:.1} GiB가 설계치 {} GiB보다 적습니다 — GPU 사용 프로그램을 종료하세요", label, f, req_gib));
+                    warn.push(format!("{} 현재 여유 VRAM {:.1} GiB가 설계치 {} GiB보다 적습니다 — 실행 중인 모델의 사용량을 고려하세요", label, f, req_gib));
                 }
             }
         }
@@ -426,16 +554,29 @@ fn goal_tie(p: &Preset, g: Goal, idx: usize) -> i64 {
 }
 
 /// 제외(No)를 제외한 후보를 목적 순으로 정렬. (프리셋, 판정) 쌍을 최대 limit개.
-pub fn for_goal<'a>(verdicts: &'a [Verdict], presets: &'a [Preset], g: Goal, limit: usize) -> Vec<(&'a Preset, &'a Verdict)> {
+pub fn for_goal<'a>(
+    verdicts: &'a [Verdict],
+    presets: &'a [Preset],
+    g: Goal,
+    limit: usize,
+) -> Vec<(&'a Preset, &'a Verdict)> {
     let mut rows: Vec<(bool, u8, i64, usize)> = Vec::new();
     for (i, (p, v)) in presets.iter().zip(verdicts.iter()).enumerate() {
         if v.fit == Fit::No {
             continue;
         }
-        rows.push((goal_match(p, g), if v.fit == Fit::Ok { 0 } else { 1 }, goal_tie(p, g, i), i));
+        rows.push((
+            goal_match(p, g),
+            if v.fit == Fit::Ok { 0 } else { 1 },
+            goal_tie(p, g, i),
+            i,
+        ));
     }
     rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-    rows.into_iter().take(limit).map(|(_, _, _, i)| (&presets[i], &verdicts[i])).collect()
+    rows.into_iter()
+        .take(limit)
+        .map(|(_, _, _, i)| (&presets[i], &verdicts[i]))
+        .collect()
 }
 
 /// 추천 행의 근거 요약(카탈로그 설계치 인용만 — 발명한 최소사양·속도 금지).
@@ -443,15 +584,25 @@ pub fn why(p: &Preset) -> String {
     let gpus = if p.gpus.is_empty() {
         "미기록".to_string()
     } else {
-        p.gpus.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" + ")
+        p.gpus
+            .iter()
+            .map(|g| g.to_string())
+            .collect::<Vec<_>>()
+            .join(" + ")
     };
     format!(
         "요구 {} GiB · {} · 문맥 {}K · KV {} · RAM {}",
         gpus,
         p.mode,
-        if p.ctx > 0 { p.ctx.to_string() } else { "미지정".into() },
+        if p.ctx > 0 {
+            p.ctx.to_string()
+        } else {
+            "미지정".into()
+        },
         if p.kv.is_empty() { "표준" } else { &p.kv },
-        p.ram.map(|r| format!("{r} GiB")).unwrap_or_else(|| "미지정".into())
+        p.ram
+            .map(|r| format!("{r} GiB"))
+            .unwrap_or_else(|| "미지정".into())
     )
 }
 
@@ -460,14 +611,24 @@ pub fn why(p: &Preset) -> String {
 /// "32, 16" 또는 "RTX 5090=32, 4060 Ti=16" 형태의 카드 목록 → Spec.
 /// arch_mode: 0=Blackwell sm_120 가정, 1=Ada sm_89, 2=확인 불가(모든 카드에 동일 적용).
 pub fn parse_manual(gpus: &str, ram: &str, driver: &str, arch_mode: usize) -> Result<Spec, String> {
-    parse_manual_cc(gpus, ram, driver, match arch_mode {
-        0 => Some((12, 0)),
-        1 => Some((8, 9)),
-        _ => None,
-    })
+    parse_manual_cc(
+        gpus,
+        ram,
+        driver,
+        match arch_mode {
+            0 => Some((12, 0)),
+            1 => Some((8, 9)),
+            _ => None,
+        },
+    )
 }
 
-pub fn parse_manual_cc(gpus: &str, ram: &str, driver: &str, cc: Option<(u32, u32)>) -> Result<Spec, String> {
+pub fn parse_manual_cc(
+    gpus: &str,
+    ram: &str,
+    driver: &str,
+    cc: Option<(u32, u32)>,
+) -> Result<Spec, String> {
     let mut cards = Vec::new();
     for raw in gpus.split([',', '+', ';', '\n']) {
         let tok = raw.trim();
@@ -478,26 +639,39 @@ pub fn parse_manual_cc(gpus: &str, ram: &str, driver: &str, cc: Option<(u32, u32
             Some((n, v)) => (Some(n.trim().to_string()), v.trim()),
             None => (None, tok),
         };
-        let gib: f64 = num
-            .parse()
-            .map_err(|_| format!("VRAM 값을 읽을 수 없어요: '{tok}' (예: 32, 16 또는 RTX 5090=32)"))?;
+        let gib: f64 = num.parse().map_err(|_| {
+            format!("VRAM 값을 읽을 수 없어요: '{tok}' (예: 32, 16 또는 RTX 5090=32)")
+        })?;
         if !(0.5..=2048.0).contains(&gib) {
             return Err(format!("VRAM이 비정상적입니다: {gib} GiB"));
         }
-        cards.push(Card { name, cc, total_gib: Some(gib), free_gib: None });
+        cards.push(Card {
+            name,
+            cc,
+            total_gib: Some(gib),
+            free_gib: None,
+        });
     }
     let ram_t = ram.trim();
     let ram_total_gib = if ram_t.is_empty() {
         None
     } else {
-        Some(ram_t.parse::<f64>().map_err(|_| "RAM을 읽을 수 없어요 (GiB 숫자, 예: 64)".to_string())?)
+        Some(
+            ram_t
+                .parse::<f64>()
+                .map_err(|_| "RAM을 읽을 수 없어요 (GiB 숫자, 예: 64)".to_string())?,
+        )
     };
     Ok(Spec {
         source: Source::Manual,
         cards,
         ram_total_gib,
         ram_free_gib: None,
-        driver: if driver.trim().is_empty() { None } else { Some(driver.trim().to_string()) },
+        driver: if driver.trim().is_empty() {
+            None
+        } else {
+            Some(driver.trim().to_string())
+        },
         cuda_driver: None,
         cuda_runtime: Vec::new(),
         runtime_scanned: false, // 다른 PC를 이 PC PATH로 검사하지 않는다
@@ -506,83 +680,46 @@ pub fn parse_manual_cc(gpus: &str, ram: &str, driver: &str, cc: Option<(u32, u32
     })
 }
 
-// ---------------- 자동 감지 (FFI) ----------------
+// ---------------- 자동 감지 ----------------
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct NvmlMemory {
-    total: u64,
-    free: u64,
-    used: u64,
-}
-
-struct Nvml {
-    init: Option<unsafe extern "system" fn() -> i32>,
-    device_count: Option<unsafe extern "system" fn(*mut u32) -> i32>,
-    handle_by_index: Option<unsafe extern "system" fn(u32, *mut *mut c_void) -> i32>,
-    get_name: Option<unsafe extern "system" fn(*mut c_void, *mut u8, u32) -> i32>,
-    get_cc: Option<unsafe extern "system" fn(*mut c_void, *mut i32, *mut i32) -> i32>,
-    get_mem: Option<unsafe extern "system" fn(*mut c_void, *mut NvmlMemory) -> i32>,
-    driver_version: Option<unsafe extern "system" fn(*mut u8, u32) -> i32>,
-    cuda_version: Option<unsafe extern "system" fn(*mut i32) -> i32>,
-}
-
-const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0400;
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
-    fn GetProcAddress(module: *mut c_void, name: *const i8) -> *mut c_void;
-}
-
-unsafe fn sym(h: *mut c_void, name: &str) -> Option<usize> {
-    let cname = std::ffi::CString::new(name).ok()?;
-    let p = GetProcAddress(h, cname.as_ptr());
-    if p.is_null() {
-        None
-    } else {
-        Some(p as usize)
+pub(crate) fn parse_gpu_csv(text: &str, spec: &mut Spec) {
+    for line in text.lines().filter(|s| !s.trim().is_empty()) {
+        let parts: Vec<_> = line.split(',').map(str::trim).collect();
+        if parts.len() != 5 {
+            // Do not shift GPU indices after a malformed device row.
+            spec.cards.clear();
+            spec.driver = None;
+            return;
+        }
+        let cc = parts[1]
+            .split_once('.')
+            .and_then(|(major, minor)| Some((major.parse().ok()?, minor.parse().ok()?)));
+        let gib = |s: &str| {
+            s.parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && *n >= 0.)
+                .map(|n| n / 1024.)
+        };
+        spec.cards.push(Card {
+            name: (!parts[0].is_empty() && !parts[0].starts_with('['))
+                .then(|| parts[0].to_string()),
+            cc,
+            total_gib: gib(parts[2]).filter(|n| *n > 0.),
+            free_gib: gib(parts[3]),
+        });
+        if driver_branch(parts[4]).is_some() {
+            spec.driver = Some(parts[4].into());
+        }
     }
 }
 
-unsafe fn fn_of<F: Copy>(h: *mut c_void, name: &str) -> Option<F> {
-    let addr = sym(h, name)?;
-    // Win64: 함수 포인터와 크기는 같은 크기(포인터). NVML은 system(cdecl) 호출.
-    Some(std::mem::transmute_copy::<usize, F>(&addr))
-}
-
-unsafe fn load_nvml() -> Option<Nvml> {
-    let wide: Vec<u16> = "nvml.dll\x00".encode_utf16().collect();
-    let h = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if h.is_null() {
-        return None;
-    }
-    Some(Nvml {
-        init: fn_of(h, "nvmlInit_v2"),
-        device_count: fn_of(h, "nvmlDeviceGetCount_v2"),
-        handle_by_index: fn_of(h, "nvmlDeviceGetHandleByIndex_v2"),
-        get_name: fn_of(h, "nvmlDeviceGetName"),
-        get_cc: fn_of(h, "nvmlDeviceGetComputeCapability"),
-        get_mem: fn_of(h, "nvmlDeviceGetMemoryInfo"),
-        driver_version: fn_of(h, "nvmlSystemGetDriverVersion"),
-        cuda_version: fn_of::<unsafe extern "system" fn(*mut i32) -> i32>(h, "nvmlSystemGetCudaDriverVersion_v2")
-            .or_else(|| fn_of(h, "nvmlSystemGetCudaDriverVersion")),
-    })
-}
-
-fn read_cstr(buf: &[u8]) -> Option<String> {
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let s = std::str::from_utf8(&buf[..end]).ok()?;
-    if s.is_empty() {
-        None
-    } else {
-        Some(s.to_string())
-    }
-}
-
-/// PATH에서 CUDA 런타임 DLL 존재 확인 (파일명만 반환. 실행·로드하지 않는다).
 fn scan_cuda_runtime() -> Vec<String> {
-    const NAMES: [&str; 4] = ["cudart64_13.dll", "cublas64_13.dll", "cudart64_12.dll", "cublas64_12.dll"];
+    const NAMES: [&str; 4] = [
+        "cudart64_13.dll",
+        "cublas64_13.dll",
+        "cudart64_12.dll",
+        "cublas64_12.dll",
+    ];
     let mut out = Vec::new();
     if let Ok(path) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path) {
@@ -597,79 +734,46 @@ fn scan_cuda_runtime() -> Vec<String> {
 }
 
 /// GPU/드라이버/CUDA/OS/코어/RAM 감지. 실패 항목은 None('확인 불가')으로 남긴다.
-/// NVML 조회는 드라이버 상태 읽기만 한다 — 엔진 기동·모델 로드·벤치마크가 아니다.
+/// nvidia-smi 조회는 드라이버 상태 읽기만 한다 — 엔진 기동·모델 로드·벤치마크가 아니다.
 pub fn detect() -> Detect {
     let mut spec = Spec::unknown(Source::Auto);
     spec.runtime_scanned = true;
     spec.cuda_runtime = scan_cuda_runtime();
 
-    let nvml = unsafe { load_nvml() };
-    let gpu_api = if nvml.is_some() { Some("NVML".to_string()) } else { None };
-    if let Some(n) = nvml {
-        let ok = unsafe { n.init.map_or(1, |f| f()) == 0 };
-        if ok {
-            let mut count: u32 = 0;
-            if let Some(f) = n.device_count {
-                if unsafe { f(&mut count) } == 0 {
-                    for i in 0..count.min(16) {
-                        let mut h: *mut c_void = std::ptr::null_mut();
-                        if n.handle_by_index.map_or(true, |f| unsafe { f(i, &mut h) } != 0) {
-                            continue;
-                        }
-                        let name = n.get_name.and_then(|f| {
-                            let mut buf = [0u8; 128];
-                            if unsafe { f(h, buf.as_mut_ptr(), buf.len() as u32) } == 0 {
-                                read_cstr(&buf)
-                            } else {
-                                None
-                            }
-                        });
-                        let cc = n.get_cc.and_then(|f| {
-                            let (mut a, mut b) = (0i32, 0i32);
-                            if unsafe { f(h, &mut a, &mut b) } == 0 && a > 0 {
-                                Some((a as u32, b.max(0) as u32))
-                            } else {
-                                None
-                            }
-                        });
-                        let mem = n.get_mem.and_then(|f| {
-                            let mut m: NvmlMemory = unsafe { std::mem::zeroed() };
-                            if unsafe { f(h, &mut m) } == 0 && m.total > 0 {
-                                Some(m)
-                            } else {
-                                None
-                            }
-                        });
-                        spec.cards.push(Card {
-                            name,
-                            cc,
-                            total_gib: mem.map(|m| m.total as f64 / (1024.0f64).powi(3)),
-                            free_gib: mem.map(|m| m.free as f64 / (1024.0f64).powi(3)),
-                        });
-                    }
-                }
-            }
-            spec.driver = n.driver_version.and_then(|f| {
-                let mut buf = [0u8; 80];
-                if unsafe { f(buf.as_mut_ptr(), buf.len() as u32) } == 0 {
-                    read_cstr(&buf)
-                } else {
-                    None
-                }
-            });
-            spec.cuda_driver = n.cuda_version.and_then(|f| {
-                let mut v = 0i32;
-                if unsafe { f(&mut v) } == 0 && v > 0 {
-                    Some(format!("{}.{:02}", v / 1000, (v / 10) % 100))
-                } else {
-                    None
-                }
-            });
+    let mut gpu_api = None;
+    let smi = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join(r"System32\nvidia-smi.exe");
+    let prog = smi
+        .to_str()
+        .filter(|_| smi.is_file())
+        .unwrap_or("nvidia-smi");
+    if let Ok(out) = crate::basalt::run_hidden(
+        prog,
+        [
+            "--query-gpu=name,compute_cap,memory.total,memory.free,driver_version",
+            "--format=csv,noheader,nounits",
+        ],
+    ) {
+        if out.status.success() {
+            parse_gpu_csv(&String::from_utf8_lossy(&out.stdout), &mut spec);
         }
     }
-
-    spec.ram_total_gib = crate::win::memory().map(|(t, _)| t / (1024.0f64).powi(3));
-    spec.ram_free_gib = crate::win::memory().map(|(_, f)| f / (1024.0f64).powi(3));
+    if !spec.cards.is_empty() {
+        gpu_api = Some("nvidia-smi".into());
+        if let Ok(out) = crate::basalt::run_hidden(prog, ["-q", "-x"]) {
+            spec.cuda_driver = String::from_utf8_lossy(&out.stdout)
+                .split_once("<cuda_version>")
+                .and_then(|(_, v)| v.split_once("</cuda_version>"))
+                .map(|(v, _)| v.trim().to_owned())
+                .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.'));
+        }
+    }
+    if let Some((total, free)) = crate::win::memory() {
+        spec.ram_total_gib = Some(total / (1024.0f64).powi(3));
+        spec.ram_free_gib = Some(free / (1024.0f64).powi(3));
+    }
     let (cores, threads) = crate::win::cpu_topology();
     spec.cores = cores;
     spec.threads = threads;
@@ -679,15 +783,29 @@ pub fn detect() -> Detect {
         None => (None, None),
     };
 
-    Detect { spec, os, os_x64, gpu_api, at: crate::win::now_unix() }
+    Detect {
+        spec,
+        os,
+        os_x64,
+        gpu_api,
+        at: crate::win::now_unix(),
+    }
 }
 
 // ---------------- 표시 헬퍼 ----------------
 
 pub fn card_line(c: &Card) -> String {
     let name = c.name.as_deref().unwrap_or("이름 확인 불가");
-    let arch = c.cc.map(arch_label).unwrap_or_else(|| "아키텍처 확인 불가".into());
-    let total = c.total_gib.map(|t| format!("{t:.0} GiB")).unwrap_or_else(|| "VRAM 확인 불가".into());
-    let free = c.free_gib.map(|f| format!(" (여유 {f:.1})")).unwrap_or_default();
+    let arch =
+        c.cc.map(arch_label)
+            .unwrap_or_else(|| "아키텍처 확인 불가".into());
+    let total = c
+        .total_gib
+        .map(|t| format!("{t:.0} GiB"))
+        .unwrap_or_else(|| "VRAM 확인 불가".into());
+    let free = c
+        .free_gib
+        .map(|f| format!(" (여유 {f:.1})"))
+        .unwrap_or_default();
     format!("{name} · {arch} · {total}{free}")
 }

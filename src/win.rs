@@ -42,11 +42,7 @@ struct MibTcpRowOwnerPid {
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn GetSystemTimes(
-        idle: *mut FILETIME,
-        kernel: *mut FILETIME,
-        user: *mut FILETIME,
-    ) -> i32;
+    fn GetSystemTimes(idle: *mut FILETIME, kernel: *mut FILETIME, user: *mut FILETIME) -> i32;
     fn GlobalMemoryStatusEx(buf: *mut MEMORYSTATUSEX) -> i32;
     fn GetProcessTimes(
         h: *mut c_void,
@@ -119,6 +115,13 @@ pub fn memory() -> Option<(f64, f64)> {
 
 /// 지정 포트의 LISTEN 소켓을 가진 pid 하나
 pub fn listener_pid(port: u16) -> Option<u32> {
+    checked_listener(port).ok().flatten()
+}
+
+pub fn checked_listener(port: u16) -> Result<Option<u32>, String> {
+    if port == 0 {
+        return Err("서버 포트를 먼저 확인하세요.".into());
+    }
     unsafe {
         let mut size: u32 = 0;
         GetExtendedTcpTable(
@@ -130,21 +133,14 @@ pub fn listener_pid(port: u16) -> Option<u32> {
             0,
         );
         if size < 4 {
-            return None;
+            return Err("수신 포트를 확인하지 못했습니다. 잠시 후 다시 시도하세요.".into());
         }
         let n = (size as usize + 3) / 4;
         let mut buf = vec![0u32; n];
         let mut size2 = size;
-        let r = GetExtendedTcpTable(
-            buf.as_mut_ptr() as *mut u8,
-            &mut size2,
-            0,
-            2,
-            3,
-            0,
-        );
+        let r = GetExtendedTcpTable(buf.as_mut_ptr() as *mut u8, &mut size2, 0, 2, 3, 0);
         if r != 0 {
-            return None;
+            return Err("수신 포트를 확인하지 못했습니다. 잠시 후 다시 시도하세요.".into());
         }
         let row_sz = size_of::<MibTcpRowOwnerPid>();
         let max_rows = (buf.len() * 4 - 4) / row_sz;
@@ -154,10 +150,10 @@ pub fn listener_pid(port: u16) -> Option<u32> {
         for row in rows {
             let p = ((row.local_port & 0xFFFF) as u16).swap_bytes();
             if p == port && row.pid != 0 {
-                return Some(row.pid);
+                return Ok(Some(row.pid));
             }
         }
-        None
+        Ok(None)
     }
 }
 
@@ -310,7 +306,10 @@ pub fn os_info() -> Option<(String, bool)> {
             _ => "아키텍처 확인 불가",
         };
         Some((
-            format!("Windows {arch} · NT {}.{} · build {}", v.dw_major_version, v.dw_minor_version, v.dw_build_number),
+            format!(
+                "Windows {arch} · NT {}.{} · build {}",
+                v.dw_major_version, v.dw_minor_version, v.dw_build_number
+            ),
             x64,
         ))
     }

@@ -17,21 +17,21 @@ pub const KIND_PERSONAL: &str = "개인";
 #[derive(Clone, Debug)]
 pub struct Preset {
     pub code: String,
-    pub title: String,   // 용도(use)
-    pub model: String,   // 모델 표시 이름
+    pub title: String, // 용도(use)
+    pub model: String, // 모델 표시 이름
     pub family: String,
-    pub pack: String,    // 대상 .basalt 파일명 (정확한 팩)
-    pub kind: String,    // 출처
+    pub pack: String, // 대상 .basalt 파일명 (정확한 팩)
+    pub kind: String, // 출처
     pub note: String,
     pub guide: String,
-    pub gpus: Vec<u64>,  // 카드당 VRAM GiB
+    pub gpus: Vec<u64>, // 카드당 VRAM GiB
     pub ram: Option<u64>,
-    pub mode: String,    // single / peer / split
+    pub mode: String, // single / peer / split
     pub img: bool,
     pub parallel: u64,
     pub kv: String,
     pub ctx: u64,
-    pub config: Value,   // Basalt v2 형태 {version, server, engine, models:[1]}
+    pub config: Value, // Basalt v2 형태 {version, server, engine, models:[1]}
     pub personal: bool,
 }
 
@@ -40,10 +40,7 @@ pub fn base_name(p: &str) -> &str {
 }
 
 fn s(v: &Value, key: &str) -> String {
-    v.get(key)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
+    v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
 fn preset_from_meta(p: &Value, personal: bool) -> Result<Preset, String> {
@@ -72,7 +69,11 @@ fn preset_from_meta(p: &Value, personal: bool) -> Result<Preset, String> {
         code: s(p, "code"),
         title: {
             let t = s(p, "use");
-            if t.is_empty() { s(p, "title") } else { t }
+            if t.is_empty() {
+                s(p, "title")
+            } else {
+                t
+            }
         }
         .or_empty("(이름 없음)"),
         model: s(p, "model"),
@@ -92,14 +93,22 @@ fn preset_from_meta(p: &Value, personal: bool) -> Result<Preset, String> {
         ram: p.get("ram").and_then(Value::as_u64),
         mode: {
             let m = s(p, "mode");
-            if m.is_empty() { "single".into() } else { m }
+            if m.is_empty() {
+                "single".into()
+            } else {
+                m
+            }
         },
         img: p.get("img").and_then(Value::as_bool).unwrap_or(false),
         parallel: p.get("parallel").and_then(Value::as_u64).unwrap_or(1),
         kv: {
             let k = s(p, "kv");
             if k.is_empty() {
-                entry.get("kv").and_then(Value::as_str).unwrap_or("").to_string()
+                entry
+                    .get("kv")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
             } else {
                 k
             }
@@ -107,7 +116,12 @@ fn preset_from_meta(p: &Value, personal: bool) -> Result<Preset, String> {
         ctx: p
             .get("ctx")
             .and_then(Value::as_u64)
-            .or_else(|| engine.get("max-context").and_then(Value::as_u64).map(|v| v / 1024))
+            .or_else(|| {
+                engine
+                    .get("max-context")
+                    .and_then(Value::as_u64)
+                    .map(|v| v / 1024)
+            })
             .unwrap_or(0),
         config: config.clone(),
         personal,
@@ -119,7 +133,11 @@ trait OrEmpty {
 }
 impl OrEmpty for String {
     fn or_empty(self, alt: &str) -> String {
-        if self.is_empty() { alt.to_string() } else { self }
+        if self.is_empty() {
+            alt.to_string()
+        } else {
+            self
+        }
     }
 }
 
@@ -161,8 +179,23 @@ pub fn parse_catalog(text: &str) -> (Vec<Preset>, Vec<String>) {
 
 // ---------------- 외부 JSON 검증 (데이터로만; 명령·비밀값 거부) ----------------
 const FORBIDDEN_KEYS: &[&str] = &[
-    "cmd", "command", "exec", "eval", "script", "shell", "token", "secret", "password",
-    "passwd", "apikey", "api_key", "api-key", "credential", "private", "env", "authorization",
+    "cmd",
+    "command",
+    "exec",
+    "eval",
+    "script",
+    "shell",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "apikey",
+    "api_key",
+    "api-key",
+    "credential",
+    "private",
+    "env",
+    "authorization",
 ];
 const ALLOWED_CONFIG_KEYS: &[&str] = &["version", "server", "engine", "models"];
 
@@ -175,7 +208,9 @@ fn scan_value(v: &Value, depth: usize) -> Result<(), String> {
             for (k, child) in o {
                 let lk = k.to_lowercase();
                 if FORBIDDEN_KEYS.iter().any(|f| lk.contains(f)) {
-                    return Err(format!("실행 명령이나 비밀값으로 보이는 키 '{k}'는 금지합니다."));
+                    return Err(format!(
+                        "실행 명령이나 비밀값으로 보이는 키 '{k}'는 금지합니다."
+                    ));
                 }
                 scan_value(child, depth + 1)?;
             }
@@ -233,7 +268,15 @@ pub fn parse_external(v: &Value, fallback_name: &str) -> Result<Preset, String> 
             }
         }
     }
-    preset_from_meta(&json!({"code": format!("ext-{}", uuid_like(&name)), "use": name.trim(), "kind": KIND_PERSONAL, "config": config}), true)
+    let mut meta = if v.get("config").is_some() {
+        v.clone()
+    } else {
+        json!({"config":config})
+    };
+    meta["code"] = json!(format!("ext-{}", uuid_like(&name)));
+    meta["use"] = json!(name.trim());
+    meta["kind"] = json!(KIND_PERSONAL);
+    preset_from_meta(&meta, true)
 }
 
 fn uuid_like(seed: &str) -> String {
@@ -256,10 +299,8 @@ pub struct DiffLine {
 
 #[derive(Clone, Default)]
 pub struct ApplyPlan {
-    pub engine: Vec<(String, Value)>,
     pub model: Vec<(String, Value)>,
     pub temperature: Option<String>,
-    pub enable_target: bool,
     pub diff: Vec<DiffLine>,
     pub warnings: Vec<String>,
 }
@@ -285,36 +326,30 @@ pub fn plan_apply(
     let mut plan = ApplyPlan::default();
     let pe = p.config.get("engine").cloned().unwrap_or(json!({}));
     let cur_engine = cfg.get("engine").cloned().unwrap_or(json!({}));
-    if let Some(o) = pe.as_object() {
-        for (k, want) in o {
-            let cur = cur_engine.get(k);
-            let same = cur.map(|c| c == want).unwrap_or(false);
-            if !same {
-                plan.engine.push((k.clone(), want.clone()));
-                plan.diff.push(DiffLine {
-                    zone: "engine",
-                    key: k.clone(),
-                    old: cur.map(show_val).unwrap_or_else(|| "기본값".into()),
-                    new: show_val(want),
-                });
-            }
-        }
-    }
-    let pen = p.config["models"][0].clone();
+    // Preset defaults belong to the chosen row, never to the live global engine.
+    let pen = &p.config["models"][0];
     let cur_entry = target_entry.cloned().unwrap_or(json!({}));
-    let no_obj = serde_json::Map::new();
-    for (k, want) in pen.as_object().unwrap_or(&no_obj) {
+    let mut effective = pe.as_object().cloned().unwrap_or_default();
+    if let Some(model) = pen.as_object() {
+        effective.extend(model.clone());
+    }
+    for (k, want) in &effective {
         if matches!(k.as_str(), "model" | "alias" | "temperature") {
             continue;
         }
-        if cur_entry.get(k).map(|c| c == want).unwrap_or(false) {
+        let before = cur_entry.get(k).or_else(|| cur_engine.get(k));
+        if before == Some(want) && cur_entry.get(k).is_some() {
             continue;
         }
         plan.model.push((k.clone(), want.clone()));
         plan.diff.push(DiffLine {
             zone: "model",
             key: k.clone(),
-            old: cur_entry.get(k).map(show_val).unwrap_or_else(|| "미지정".into()),
+            old: if cur_entry.get(k).is_none() && before.is_some() {
+                format!("공통값 {}", show_val(before.unwrap()))
+            } else {
+                before.map(show_val).unwrap_or_else(|| "미지정".into())
+            },
             new: show_val(want),
         });
     }
@@ -325,7 +360,11 @@ pub fn plan_apply(
             plan.diff.push(DiffLine {
                 zone: "model",
                 key: "temperature".into(),
-                old: if target_temp.is_empty() { "기본값".into() } else { target_temp.into() },
+                old: if target_temp.is_empty() {
+                    "기본값".into()
+                } else {
+                    target_temp.into()
+                },
                 new: want,
             });
         }
@@ -362,7 +401,6 @@ pub fn plan_apply(
         }
     }
     if !target_enabled {
-        plan.enable_target = true;
         plan.warnings.push("선택 모델이 꺼져 있어 켜집니다.".into());
     }
     if !p.pack.is_empty() && base_name(target_path).to_lowercase() != p.pack.to_lowercase() {
@@ -381,21 +419,10 @@ pub fn plan_apply(
 /// 계획을 편집 초안(cfg/rows)에 반영한다. 저장 전이므로 메모리만 바꾼다.
 pub fn apply_plan(
     plan: &ApplyPlan,
-    cfg: &mut Value,
     rows: &mut [crate::basalt::ModelRow],
     target: usize,
 ) -> Result<(), String> {
     let row = rows.get_mut(target).ok_or("대상 모델이 없어요.")?;
-    if !plan.engine.is_empty() {
-        let eng = cfg
-            .as_object_mut()
-            .ok_or("설정 최상위가 객체가 아니에요.")?
-            .entry("engine")
-            .or_insert_with(|| json!({}));
-        for (k, v) in &plan.engine {
-            eng[k] = v.clone();
-        }
-    }
     let mut entry = row.entry.clone().unwrap_or_else(|| json!({"gpu": "0"}));
     if !entry.is_object() {
         entry = json!({"gpu": "0"});
@@ -427,14 +454,26 @@ pub fn load_personal(dir: &Path) -> (PersonalStore, Vec<String>) {
     let text = match std::fs::read_to_string(personal_file(dir)) {
         Ok(t) => t,
         Err(_) => {
-            return (PersonalStore { presets: vec![], favorites: vec![] }, warns);
+            return (
+                PersonalStore {
+                    presets: vec![],
+                    favorites: vec![],
+                },
+                warns,
+            );
         }
     };
     let v: Value = match serde_json::from_str(&text) {
         Ok(v) => v,
         Err(e) => {
             warns.push(format!("개인 프리셋 파일을 읽을 수 없어 무시했습니다: {e}"));
-            return (PersonalStore { presets: vec![], favorites: vec![] }, warns);
+            return (
+                PersonalStore {
+                    presets: vec![],
+                    favorites: vec![],
+                },
+                warns,
+            );
         }
     };
     let presets = v
@@ -461,7 +500,12 @@ pub fn load_personal(dir: &Path) -> (PersonalStore, Vec<String>) {
     let favorites = v
         .get("favorites")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
         .unwrap_or_default();
     (PersonalStore { presets, favorites }, warns)
 }
@@ -494,55 +538,29 @@ pub fn save_personal(dir: &Path, store: &PersonalStore) -> Result<(), String> {
 }
 
 /// 현재 편집 초안(cfg.engine + 대상 모델 entry)을 개인 프리셋으로 담는다.
-pub fn capture_personal(name: &str, cfg: &Value, entry: &Value, temp: &str) -> Preset {
+pub fn capture_personal(
+    name: &str,
+    cfg: &Value,
+    entry: &Value,
+    temp: &str,
+) -> Result<Preset, String> {
     let mut entry = entry.clone();
-    if let (Some(t), Some(o)) = (temperature_json(temp), entry.as_object_mut()) {
-        o.insert("temperature".into(), t);
+    let obj = entry
+        .as_object_mut()
+        .ok_or("모델 정보가 올바르지 않습니다.")?;
+    if let Some(t) = crate::basalt::temperature(temp)? {
+        obj.insert("temperature".into(), json!(t));
+    } else {
+        obj.remove("temperature");
     }
-    let engine = cfg.get("engine").cloned().unwrap_or(json!({}));
     let config = json!({
-        "version": cfg.get("version").cloned().unwrap_or(json!(2)),
-        "engine": engine,
+        "version": 2,
+        "engine": cfg.get("engine").cloned().unwrap_or(json!({})),
         "models": [entry],
     });
-    let mut p = parse_external(&config, name.trim()).unwrap_or_else(|_| Preset {
-        code: format!("personal-{}", uuid_like(name)),
-        title: name.trim().to_string(),
-        model: String::new(),
-        family: String::new(),
-        pack: String::new(),
-        kind: KIND_PERSONAL.to_string(),
-        note: String::new(),
-        guide: String::new(),
-        gpus: vec![],
-        ram: None,
-        mode: "single".into(),
-        img: false,
-        parallel: 1,
-        kv: String::new(),
-        ctx: 0,
-        config: config.clone(),
-        personal: true,
-    });
-    p.title = name.trim().to_string();
-    p.kind = KIND_PERSONAL.to_string();
-    p.personal = true;
-    if p.code.is_empty() {
-        p.code = format!("personal-{}", uuid_like(name));
-    }
-    p
+    parse_external(&config, name.trim())
 }
 
-fn temperature_json(text: &str) -> Option<Value> {
-    let t = text.trim();
-    if t.is_empty() {
-        return None;
-    }
-    t.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.).map(|v| json!(v))
-}
-
-// ---------------- JSON 가져오기/내보내기 ----------------
-/// 폴더의 *.json을 읽어 개인 프리셋으로 변환. 실패 항목은 이름과 사유로 남긴다.
 pub fn import_dir(dir: &Path) -> (Vec<Preset>, Vec<String>) {
     let mut ok = Vec::new();
     let mut bad = Vec::new();
@@ -554,13 +572,19 @@ pub fn import_dir(dir: &Path) -> (Vec<Preset>, Vec<String>) {
         .iter()
         .filter(|e| {
             e.path().is_file()
-                && e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("json"))
+                && e.path()
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("json"))
         })
         .map(|e| e.path())
         .collect();
     files.sort();
     for f in files {
-        let stem = f.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        let stem = f
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
         let text = match std::fs::read_to_string(&f) {
             Ok(t) => t,
             Err(e) => {
@@ -588,17 +612,41 @@ pub fn export_preset(dir: &Path, p: &Preset) -> Result<PathBuf, String> {
     let safe: String = p
         .title
         .chars()
-        .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' } else { c })
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
         .take(48)
         .collect();
-    let path = dir.join(format!("{}-{}.json", if safe.trim().is_empty() { "preset" } else { safe.trim() }, p.code));
+    scan_value(&p.config, 0)?;
+    let code: String = p
+        .code
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(60)
+        .collect();
+    let path = dir.join(format!(
+        "{}-{}.json",
+        if safe.trim().is_empty() {
+            "preset"
+        } else {
+            safe.trim()
+        },
+        code
+    ));
     let body = json!({
         "title": p.title, "model": p.model, "family": p.family, "kind": p.kind,
         "note": p.note, "gpu": p.gpus, "ram": p.ram, "mode": p.mode, "img": p.img,
         "parallel": p.parallel, "kv": p.kv, "ctx": p.ctx, "config": p.config,
     });
-    std::fs::write(&path, serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
     Ok(path)
 }
 
@@ -606,18 +654,45 @@ pub fn export_preset(dir: &Path, p: &Preset) -> Result<PathBuf, String> {
 #[derive(Clone)]
 pub struct Filters {
     pub q: String,
-    pub kind: usize,    // 0=전체, 1=현재 설정, 2=문서 예시, 3=설계안, 4=개인
-    pub family: usize,  // 0=전체
-    pub pack: usize,    // 0=전체
-    pub gpu: usize,     // 0=전체, 이후 카드 수·VRAM 조합
-    pub ram: usize,     // 0=전체
-    pub usef: usize,    // 0=전체
+    pub kind: usize,   // 0=전체, 1=현재 설정, 2=문서 예시, 3=설계안, 4=개인
+    pub family: usize, // 0=전체
+    pub pack: usize,   // 0=전체
+    pub gpu: usize,    // 0=전체, 이후 카드 수·VRAM 조합
+    pub ram: usize,    // 0=전체
+    pub usef: usize,   // 0=전체
     pub fav: bool,
+}
+
+impl Filters {
+    pub fn select(&mut self, id: usize, value: usize) {
+        match id {
+            0 => {
+                if self.family != value {
+                    self.pack = 0;
+                }
+                self.family = value;
+            }
+            1 => self.pack = value,
+            2 => self.gpu = value,
+            3 => self.ram = value,
+            4 => self.usef = value,
+            _ => {}
+        }
+    }
 }
 
 impl Default for Filters {
     fn default() -> Self {
-        Self { q: String::new(), kind: 0, family: 0, pack: 0, gpu: 0, ram: 0, usef: 0, fav: false }
+        Self {
+            q: String::new(),
+            kind: 0,
+            family: 0,
+            pack: 0,
+            gpu: 0,
+            ram: 0,
+            usef: 0,
+            fav: false,
+        }
     }
 }
 
@@ -642,26 +717,54 @@ pub fn filter_options(all: &[Preset]) -> FilterOptions {
                 if p.gpus.is_empty() {
                     "확인 불가".to_string()
                 } else {
-                    p.gpus.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" + ")
+                    p.gpus
+                        .iter()
+                        .map(|g| g.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" + ")
                 }
             })
             .collect(),
     );
     let rams = sorted_unique(
         all.iter()
-            .map(|p| p.ram.map(|r| format!("{r} GB")).unwrap_or_else(|| "미지정".into()))
+            .map(|p| {
+                p.ram
+                    .map(|r| format!("{r} GB"))
+                    .unwrap_or_else(|| "미지정".into())
+            })
             .collect(),
     );
     FilterOptions {
-        families: sorted_unique(all.iter().map(|p| p.family.clone()).filter(|f| !f.is_empty()).collect()),
-        packs: sorted_unique(all.iter().map(|p| p.pack.clone()).filter(|f| !f.is_empty()).collect()),
-        uses: sorted_unique(all.iter().map(|p| p.title.clone()).filter(|f| !f.is_empty()).collect()),
+        families: sorted_unique(
+            all.iter()
+                .map(|p| p.family.clone())
+                .filter(|f| !f.is_empty())
+                .collect(),
+        ),
+        packs: sorted_unique(
+            all.iter()
+                .map(|p| p.pack.clone())
+                .filter(|f| !f.is_empty())
+                .collect(),
+        ),
+        uses: sorted_unique(
+            all.iter()
+                .map(|p| p.title.clone())
+                .filter(|f| !f.is_empty())
+                .collect(),
+        ),
         gpus,
         rams,
     }
 }
 
-pub fn filter_presets(all: &[Preset], f: &Filters, favs: &[String], opts: &FilterOptions) -> Vec<usize> {
+pub fn filter_presets(
+    all: &[Preset],
+    f: &Filters,
+    favs: &[String],
+    opts: &FilterOptions,
+) -> Vec<usize> {
     let q = f.q.trim().to_lowercase();
     let kind_of = |p: &Preset| match (p.personal, p.kind.as_str()) {
         (true, _) => 4,
@@ -680,33 +783,59 @@ pub fn filter_presets(all: &[Preset], f: &Filters, favs: &[String], opts: &Filte
             if f.fav && !favs.iter().any(|c| *c == p.code) {
                 return false;
             }
-            if f.family != 0 && opts.families.get(f.family - 1).map(|x| *x != p.family).unwrap_or(true) {
+            if f.family != 0
+                && opts
+                    .families
+                    .get(f.family - 1)
+                    .map(|x| *x != p.family)
+                    .unwrap_or(true)
+            {
                 return false;
             }
-            if f.pack != 0 && opts.packs.get(f.pack - 1).map(|x| *x != p.pack).unwrap_or(true) {
+            if f.pack != 0
+                && opts
+                    .packs
+                    .get(f.pack - 1)
+                    .map(|x| *x != p.pack)
+                    .unwrap_or(true)
+            {
                 return false;
             }
             if f.gpu != 0 {
                 let g = if p.gpus.is_empty() {
                     "확인 불가".to_string()
                 } else {
-                    p.gpus.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" + ")
+                    p.gpus
+                        .iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" + ")
                 };
                 if opts.gpus.get(f.gpu - 1).map(|x| *x != g).unwrap_or(true) {
                     return false;
                 }
             }
             if f.ram != 0 {
-                let r = p.ram.map(|r| format!("{r} GB")).unwrap_or_else(|| "미지정".into());
+                let r = p
+                    .ram
+                    .map(|r| format!("{r} GB"))
+                    .unwrap_or_else(|| "미지정".into());
                 if opts.rams.get(f.ram - 1).map(|x| *x != r).unwrap_or(true) {
                     return false;
                 }
             }
-            if f.usef != 0 && opts.uses.get(f.usef - 1).map(|x| *x != p.title).unwrap_or(true) {
+            if f.usef != 0
+                && opts
+                    .uses
+                    .get(f.usef - 1)
+                    .map(|x| *x != p.title)
+                    .unwrap_or(true)
+            {
                 return false;
             }
             if !q.is_empty() {
-                let hay = format!("{} {} {} {} {}", p.title, p.model, p.family, p.pack, p.note).to_lowercase();
+                let hay = format!("{} {} {} {} {}", p.title, p.model, p.family, p.pack, p.note)
+                    .to_lowercase();
                 if !hay.contains(&q) {
                     return false;
                 }
@@ -717,7 +846,13 @@ pub fn filter_presets(all: &[Preset], f: &Filters, favs: &[String], opts: &Filte
         .collect();
     out.sort_by_key(|&i| {
         let fav = favs.iter().any(|c| *c == all[i].code);
-        (!fav, !all[i].personal, all[i].family.clone(), all[i].pack.clone(), all[i].code.clone())
+        (
+            !fav,
+            !all[i].personal,
+            all[i].family.clone(),
+            all[i].pack.clone(),
+            all[i].code.clone(),
+        )
     });
     out
 }

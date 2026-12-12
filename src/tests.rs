@@ -1,8 +1,8 @@
+use super::bench;
+use super::hw;
 use super::{
     apply_cfg_edit, basalt::*, g_host, g_num, splice_utf16, validate_option, win, Path, Value,
 };
-use super::bench;
-use super::hw;
 use serde_json::json;
 use std::fs;
 
@@ -130,16 +130,49 @@ fn catalog_loads_completely() {
     let (list, warns) = presets::parse_catalog(presets::CATALOG_JSON);
     assert!(warns.is_empty(), "손상 항목: {warns:?}");
     assert_eq!(list.len(), 51);
-    assert_eq!(list.iter().filter(|p| p.kind == presets::KIND_NOW).count(), 1);
-    assert_eq!(list.iter().filter(|p| p.kind == presets::KIND_DOC).count(), 3);
-    assert_eq!(list.iter().filter(|p| p.kind == presets::KIND_DESIGN).count(), 47);
-    assert_eq!(list.iter().filter(|p| p.kind == presets::KIND_NOW && !p.personal).count(), 1);
-    assert_eq!(list.iter().map(|p| p.family.clone()).collect::<HashSet<_>>().len(), 12);
-    assert_eq!(list.iter().map(|p| p.pack.clone()).collect::<HashSet<_>>().len(), 22, "pack은 config 경로 기준");
+    assert_eq!(
+        list.iter().filter(|p| p.kind == presets::KIND_NOW).count(),
+        1
+    );
+    assert_eq!(
+        list.iter().filter(|p| p.kind == presets::KIND_DOC).count(),
+        3
+    );
+    assert_eq!(
+        list.iter()
+            .filter(|p| p.kind == presets::KIND_DESIGN)
+            .count(),
+        47
+    );
+    assert_eq!(
+        list.iter()
+            .filter(|p| p.kind == presets::KIND_NOW && !p.personal)
+            .count(),
+        1
+    );
+    assert_eq!(
+        list.iter()
+            .map(|p| p.family.clone())
+            .collect::<HashSet<_>>()
+            .len(),
+        12
+    );
+    assert_eq!(
+        list.iter()
+            .map(|p| p.pack.clone())
+            .collect::<HashSet<_>>()
+            .len(),
+        22,
+        "pack은 config 경로 기준"
+    );
     let codes: HashSet<&str> = list.iter().map(|p| p.code.as_str()).collect();
     assert_eq!(codes.len(), 51, "code는 고유해야 합니다");
     for p in &list {
-        assert!(!p.title.is_empty() && !p.guide.is_empty(), "{} 본문 필수", p.code);
+        assert!(
+            !p.title.is_empty() && !p.guide.is_empty(),
+            "{} 본문 필수",
+            p.code
+        );
         assert_eq!(p.config["models"].as_array().map(|a| a.len()), Some(1));
     }
 }
@@ -159,28 +192,64 @@ fn catalog_corrupt_entry_skipped_others_kept() {
 #[test]
 fn catalog_duplicate_codes_fixed() {
     let one = |t: &str| json!({"code":"dup","title":t,"guide":"g","config":{"version":2,"models":[{"model":"m.basalt"}]}});
-    let src = format!("{{\"presets\":[{},{},{}]}}", one("가"), one("나"), one("다"));
+    let src = format!(
+        "{{\"presets\":[{},{},{}]}}",
+        one("가"),
+        one("나"),
+        one("다")
+    );
     let (out, warns) = presets::parse_catalog(&src);
     assert_eq!(out.len(), 3);
     assert!(!warns.is_empty(), "중복 코드는 기록해야 합니다");
     let codes: HashSet<&str> = out.iter().map(|p| p.code.as_str()).collect();
-    assert_eq!(codes.len(), 3, "코드가 고유하게 보정되어야 합니다: {:?}", out.iter().map(|p| &p.code).collect::<Vec<_>>());
+    assert_eq!(
+        codes.len(),
+        3,
+        "코드가 고유하게 보정되어야 합니다: {:?}",
+        out.iter().map(|p| &p.code).collect::<Vec<_>>()
+    );
 }
 
 #[test]
 fn external_import_rejects_commands_and_secrets() {
-    for k in ["cmd", "command", "exec", "script", "env", "token", "password", "Authorization", "X-API-Key", "api_key"] {
+    for k in [
+        "cmd",
+        "command",
+        "exec",
+        "script",
+        "env",
+        "token",
+        "password",
+        "Authorization",
+        "X-API-Key",
+        "api_key",
+    ] {
         let src = json!({"version":2,"models":[{"model":"m.basalt",(k):"evil"}]});
-        assert!(presets::parse_external(&src, "나쁜설정").is_err(), "{k}는 거부해야 합니다");
+        assert!(
+            presets::parse_external(&src, "나쁜설정").is_err(),
+            "{k}는 거부해야 합니다"
+        );
     }
     let src = json!({"version":2,"server":{"token":"x"},"models":[{"model":"m.basalt"}]});
-    assert!(presets::parse_external(&src, "토큰설정").is_err(), "서버 토큰 거부");
+    assert!(
+        presets::parse_external(&src, "토큰설정").is_err(),
+        "서버 토큰 거부"
+    );
     let src = json!({"version":2,"models":[{"model":"a.basalt"},{"model":"b.basalt"}]});
-    assert!(presets::parse_external(&src, "두개").is_err(), "모델 2개 이상 거부");
+    assert!(
+        presets::parse_external(&src, "두개").is_err(),
+        "모델 2개 이상 거부"
+    );
     let src = json!({"version":3,"models":[{"model":"m.basalt"}]});
-    assert!(presets::parse_external(&src, "버전3").is_err(), "version 3 거부");
+    assert!(
+        presets::parse_external(&src, "버전3").is_err(),
+        "version 3 거부"
+    );
     let src = json!({"version":2,"hacker":{"run":1},"models":[{"model":"m.basalt"}]});
-    assert!(presets::parse_external(&src, "미확인").is_err(), "미확인 최상위 키 거부");
+    assert!(
+        presets::parse_external(&src, "미확인").is_err(),
+        "미확인 최상위 키 거부"
+    );
     let src = json!({"version":2,"server":{"port":"8081"},"models":[{"model":"m.basalt","temperature":0.5}]});
     let p = presets::parse_external(&src, "내 설정").unwrap();
     assert!(p.personal && p.kind == presets::KIND_PERSONAL);
@@ -206,14 +275,27 @@ fn apply_plan_preserves_server_paths_aliases_and_other_models() {
             "chat-template-aliases":["b"],"eos":["</s>"],"rope":100000,"extra-key":"keepme"}]
     });
     let p = presets::parse_external(&preset_src, "지정 프리셋").unwrap();
-    let mut merged = cfg.clone();
+    let merged = cfg.clone();
     let mut rows = build_rows(&Paths::new(Path::new("example")), &merged);
     assert_eq!(rows.len(), 2);
-    let plan = presets::plan_apply(&p, &merged, &rows[0].path, rows[0].entry.as_ref(), rows[0].enabled, &rows[0].temp.clone());
+    let plan = presets::plan_apply(
+        &p,
+        &merged,
+        &rows[0].path,
+        rows[0].entry.as_ref(),
+        rows[0].enabled,
+        &rows[0].temp.clone(),
+    );
     // 서버 값은 적용 대상이 아니라 '보존' 확인 줄로만 표시
-    assert!(plan.engine.iter().all(|(k, _)| k != "host" && k != "port"));
-    assert!(plan.diff.iter().any(|d| d.zone == "server" && d.new.contains("보존")), "{:?}", plan.diff);
-    presets::apply_plan(&plan, &mut merged, &mut rows, 0).unwrap();
+    assert!(plan.model.iter().all(|(k, _)| k != "host" && k != "port"));
+    assert!(
+        plan.diff
+            .iter()
+            .any(|d| d.zone == "server" && d.new.contains("보존")),
+        "{:?}",
+        plan.diff
+    );
+    presets::apply_plan(&plan, &mut rows, 0).unwrap();
     let form2 = Form {
         host: g_host(&merged["server"]),
         port: g_num(&merged["server"], "port", "8080"),
@@ -221,15 +303,32 @@ fn apply_plan_preserves_server_paths_aliases_and_other_models() {
         vram: g_num(&merged["engine"], "vram-reserve-mib", ""),
     };
     let final_cfg = edited_config(&merged, &rows, &form2).unwrap();
-    assert_eq!(final_cfg["server"]["host"], cfg["server"]["host"], "서버 호스트는 절대 바뀌면 안 됩니다");
-    assert_eq!(final_cfg["server"]["proxy-mode"], cfg["server"]["proxy-mode"], "서버 프록시 설정 유지");
+    assert_eq!(
+        final_cfg["server"]["host"], cfg["server"]["host"],
+        "서버 호스트는 절대 바뀌면 안 됩니다"
+    );
+    assert_eq!(
+        final_cfg["server"]["proxy-mode"], cfg["server"]["proxy-mode"],
+        "서버 프록시 설정 유지"
+    );
     assert_eq!(
         final_cfg["server"]["port"].as_u64(),
-        cfg["server"]["port"].to_string().trim_matches('"').parse::<u64>().ok(),
+        cfg["server"]["port"]
+            .to_string()
+            .trim_matches('"')
+            .parse::<u64>()
+            .ok(),
         "포트 값 유지(폼이 숫자 타입으로 정규화하는 것은 기존 동작)"
     );
-    assert_eq!(final_cfg["models"].as_array().unwrap().len(), 2, "모델 개수 유지");
-    assert_eq!(final_cfg["models"][1], cfg["models"][1], "다른 모델은 원본 그대로");
+    assert_eq!(
+        final_cfg["models"].as_array().unwrap().len(),
+        2,
+        "모델 개수 유지"
+    );
+    assert_eq!(
+        final_cfg["models"][1], cfg["models"][1],
+        "다른 모델은 원본 그대로"
+    );
     let m0 = &final_cfg["models"][0];
     assert_eq!(m0["alias"], "keep", "별칭 유지");
     assert_eq!(m0["model"], "models/keep-me.basalt", "경로 유지");
@@ -239,8 +338,11 @@ fn apply_plan_preserves_server_paths_aliases_and_other_models() {
     assert_eq!(m0["eos"].as_array().unwrap()[0], "</s>");
     assert_eq!(m0["rope"], 100000);
     assert_eq!(m0["extra-key"], "keepme", "프리셋의 추가 키도 반영");
-    assert_eq!(final_cfg["engine"]["flash-attn"], "on");
-    assert_eq!(final_cfg["engine"]["spec"], "auto", "프리셋이 지정하지 않은 engine 키는 유지");
+    assert_eq!(m0["flash-attn"], "on");
+    assert_eq!(
+        final_cfg["engine"]["spec"], "auto",
+        "프리셋이 지정하지 않은 engine 키는 유지"
+    );
 }
 
 #[test]
@@ -273,7 +375,10 @@ fn personal_save_roundtrip_and_favorite_first() {
     .unwrap();
     assert!(p.personal);
     let code = p.code.clone();
-    let store = presets::PersonalStore { presets: vec![p.clone()], favorites: vec![code.clone()] };
+    let store = presets::PersonalStore {
+        presets: vec![p.clone()],
+        favorites: vec![code.clone()],
+    };
     presets::save_personal(&dir, &store).unwrap();
     let (loaded, warns) = presets::load_personal(&dir);
     assert!(warns.is_empty(), "{warns:?}");
@@ -281,7 +386,10 @@ fn personal_save_roundtrip_and_favorite_first() {
     assert_eq!(loaded.presets[0].code, code);
     assert_eq!(loaded.favorites, vec![code.clone()], "즐겨찾기 유지");
     // 같은 코드 재저장 → 중복 아님(교체)
-    let store2 = presets::PersonalStore { presets: vec![p], favorites: vec![code.clone()] };
+    let store2 = presets::PersonalStore {
+        presets: vec![p],
+        favorites: vec![code.clone()],
+    };
     presets::save_personal(&dir, &store2).unwrap();
     let (loaded2, _) = presets::load_personal(&dir);
     assert_eq!(loaded2.presets.len(), 1);
@@ -290,16 +398,34 @@ fn personal_save_roundtrip_and_favorite_first() {
     let mut all = cat.clone();
     all.extend(loaded2.presets.clone());
     let opts = presets::filter_options(&all);
-    let f = presets::Filters { q: String::new(), kind: 0, family: 0, pack: 0, gpu: 0, ram: 0, usef: 0, fav: false };
+    let f = presets::Filters {
+        q: String::new(),
+        kind: 0,
+        family: 0,
+        pack: 0,
+        gpu: 0,
+        ram: 0,
+        usef: 0,
+        fav: false,
+    };
     let order = presets::filter_presets(&all, &f, &[code.clone()], &opts);
     assert_eq!(order.len(), all.len());
-    assert!(all[order[0]].personal && all[order[0]].code == code, "즐겨찾기 개인 프리셋 우선");
+    assert!(
+        all[order[0]].personal && all[order[0]].code == code,
+        "즐겨찾기 개인 프리셋 우선"
+    );
     // 즐겨찾기 필터
     let f_fav = presets::Filters { fav: true, ..f };
     let only = presets::filter_presets(&all, &f_fav, &[code], &opts);
     assert_eq!(only.len(), 1);
     // 현재 초안 → 개인 캡처
-    let cap = presets::capture_personal("내 초안", &json!({"version":2,"engine":{"spec":"8bit"}}), &json!({"model":"x.basalt","alias":"na"}), "0.7");
+    let cap = presets::capture_personal(
+        "내 초안",
+        &json!({"version":2,"engine":{"spec":"8bit"}}),
+        &json!({"model":"x.basalt","alias":"na"}),
+        "0.7",
+    )
+    .unwrap();
     assert!(cap.personal && cap.kind == presets::KIND_PERSONAL);
     assert_eq!(cap.config["models"].as_array().unwrap().len(), 1);
     fs::remove_dir_all(&dir).unwrap();
@@ -342,13 +468,7 @@ fn verdict_of(all: &[presets::Preset], spec: &hw::Spec, code: &str) -> hw::Verdi
     hw::check_preset(p, spec)
 }
 
-fn fake(
-    family: &str,
-    mode: &str,
-    gpus: &[u64],
-    ram: Option<u64>,
-    ctx: u64,
-) -> presets::Preset {
+fn fake(family: &str, mode: &str, gpus: &[u64], ram: Option<u64>, ctx: u64) -> presets::Preset {
     presets::Preset {
         code: "TST".into(),
         title: "테스트".into(),
@@ -373,8 +493,20 @@ fn fake(
 #[test]
 fn hw_goal_list_and_uncertainty_notes() {
     assert_eq!(hw::GOALS.len(), 8);
-    for name in ["전체", "메모리 절약", "속도", "품질", "긴 문맥", "코딩", "이미지", "동시 요청"] {
-        assert!(hw::GOALS.iter().any(|(n, _)| *n == name), "목적 '{name}' 누락");
+    for name in [
+        "전체",
+        "메모리 절약",
+        "속도",
+        "품질",
+        "긴 문맥",
+        "코딩",
+        "이미지",
+        "동시 요청",
+    ] {
+        assert!(
+            hw::GOALS.iter().any(|(n, _)| *n == name),
+            "목적 '{name}' 누락"
+        );
     }
     // 근거 없는 속도·품질 보장을 금지하는 고지를 각 목적에 붙인다(TASK).
     assert!(hw::goal_note(hw::Goal::Speed).contains("측정되지"));
@@ -394,11 +526,17 @@ fn hw_single_card_sizes_fit() {
             .iter()
             .filter(|p| p.mode == "single" && p.gpus == vec![size])
             .collect();
-        assert!(!matching.is_empty(), "{size}GB 단일 카드 프리셋이 카탈로그에 없어요");
+        assert!(
+            !matching.is_empty(),
+            "{size}GB 단일 카드 프리셋이 카탈로그에 없어요"
+        );
         let passes = matching
             .iter()
             .any(|p| hw::check_preset(p, &spec).fit != hw::Fit::No);
-        assert!(passes, "{size}GB 카드에서 {size}GB 요구 프리셋이 전부 제외됨 — 카드별 짝지음 오류");
+        assert!(
+            passes,
+            "{size}GB 카드에서 {size}GB 요구 프리셋이 전부 제외됨 — 카드별 짝지음 오류"
+        );
     }
 }
 
@@ -406,11 +544,21 @@ fn hw_single_card_sizes_fit() {
 fn hw_vram_is_paired_per_card_not_summed() {
     // 총 48 GiB 단일 카드: 요구 [24,24]는 총합은 같아도 카드 수가 모자라 제외된다(총합 합산 금지).
     let spec = healthy(vec![(48.0, Some((12, 0)))]);
-    let v = hw::check_preset(&fake("Qwen3.8-Flash-Next", "peer", &[24, 24], Some(64), 32), &spec);
+    let v = hw::check_preset(
+        &fake("Qwen3.8-Flash-Next", "peer", &[24, 24], Some(64), 32),
+        &spec,
+    );
     assert_eq!(v.fit, hw::Fit::No);
-    assert!(v.reasons.iter().any(|r| r.contains("GPU가 2장 필요")), "사유: {:?}", v.reasons);
+    assert!(
+        v.reasons.iter().any(|r| r.contains("GPU가 2장 필요")),
+        "사유: {:?}",
+        v.reasons
+    );
     // 요구 32 ↔ 실제 48(단일)는 통과 — 총합이 아니라 카드별 실제 용량으로만 판단한다.
-    let v2 = hw::check_preset(&fake("Qwen3.8-Flash-Next", "single", &[32], Some(64), 32), &spec);
+    let v2 = hw::check_preset(
+        &fake("Qwen3.8-Flash-Next", "single", &[32], Some(64), 32),
+        &spec,
+    );
     assert_ne!(v2.fit, hw::Fit::No);
 }
 
@@ -418,11 +566,19 @@ fn hw_vram_is_paired_per_card_not_summed() {
 fn hw_mixed_32_16_pairing() {
     let all = catalog();
     let spec = healthy(vec![(32.0, Some((12, 0))), (16.0, Some((12, 0)))]);
-    assert_eq!(verdict_of(&all, &spec, "21").fit, hw::Fit::Ok, "32+16 peer(근거 있음)가 Ok여야 합니다");
+    assert_eq!(
+        verdict_of(&all, &spec, "21").fit,
+        hw::Fit::Ok,
+        "32+16 peer(근거 있음)가 Ok여야 합니다"
+    );
     assert_eq!(verdict_of(&all, &spec, "44").fit, hw::Fit::Ok);
     let v = verdict_of(&all, &spec, "22"); // 요구 [32,32] — 두 번째 카드 16GiB로는 부족
     assert_eq!(v.fit, hw::Fit::No);
-    assert!(v.reasons.iter().any(|r| r.contains("VRAM 부족")), "사유: {:?}", v.reasons);
+    assert!(
+        v.reasons.iter().any(|r| r.contains("VRAM 부족")),
+        "사유: {:?}",
+        v.reasons
+    );
 }
 
 #[test]
@@ -444,7 +600,11 @@ fn hw_insufficient_ram_blocks_and_warns() {
     tight.ram_total_gib = Some(64.0);
     let v = verdict_of(&all, &tight, "01"); // RAM 요구 192
     assert_eq!(v.fit, hw::Fit::No);
-    assert!(v.reasons.iter().any(|r| r.contains("RAM 부족")), "사유: {:?}", v.reasons);
+    assert!(
+        v.reasons.iter().any(|r| r.contains("RAM 부족")),
+        "사유: {:?}",
+        v.reasons
+    );
     let mut near = healthy(vec![(32.0, Some((12, 0)))]);
     near.ram_total_gib = Some(196.0);
     let v2 = verdict_of(&all, &near, "01");
@@ -459,7 +619,10 @@ fn hw_unsupported_gpu_excludes_everything() {
     for cc in [(7u32, 5u32), (8, 9), (12, 1)] {
         let spec = healthy(vec![(32.0, Some(cc))]);
         let vs = hw::recommend(&spec, &all);
-        assert!(vs.iter().all(|v| v.fit == hw::Fit::No), "{cc:?} 주 카드에서 통과 항목이 있어요");
+        assert!(
+            vs.iter().all(|v| v.fit == hw::Fit::No),
+            "{cc:?} 주 카드에서 통과 항목이 있어요"
+        );
     }
 }
 
@@ -468,7 +631,10 @@ fn hw_detect_failure_stays_conservative() {
     let all = catalog();
     let spec = hw::Spec::unknown(hw::Source::Auto);
     let vs = hw::recommend(&spec, &all);
-    assert!(vs.iter().all(|v| v.fit != hw::Fit::Ok), "감지 실패 상태에서 확신(Ok)은 금지");
+    assert!(
+        vs.iter().all(|v| v.fit != hw::Fit::Ok),
+        "감지 실패 상태에서 확신(Ok)은 금지"
+    );
     let v = verdict_of(&all, &spec, "01");
     assert_eq!(v.fit, hw::Fit::Warn);
     assert!(v.reasons.iter().any(|r| r.contains("GPU 확인 불가")));
@@ -478,24 +644,47 @@ fn hw_detect_failure_stays_conservative() {
 #[test]
 fn hw_variant_pack_and_context_limits() {
     let spec = healthy(vec![(32.0, Some((12, 0)))]);
-    let v = hw::check_preset(&fake("Qwen3.8-Flash-Next", "single", &[32, 16], None, 32), &spec);
-    assert!(v.reasons.iter().any(|r| r.contains("변형 팩")), "사유: {:?}", v.reasons);
-    let v2 = hw::check_preset(&fake("Qwen3.8-Flash-Next", "tensor", &[32], None, 32), &spec);
+    let v = hw::check_preset(
+        &fake("Qwen3.8-Flash-Next", "single", &[32, 16], None, 32),
+        &spec,
+    );
+    assert!(
+        v.reasons.iter().any(|r| r.contains("변형 팩")),
+        "사유: {:?}",
+        v.reasons
+    );
+    let v2 = hw::check_preset(
+        &fake("Qwen3.8-Flash-Next", "tensor", &[32], None, 32),
+        &spec,
+    );
     assert_eq!(v2.fit, hw::Fit::No);
-    assert!(v2.reasons.iter().any(|r| r.contains("지원되지 않는 GPU 모드")));
+    assert!(v2
+        .reasons
+        .iter()
+        .any(|r| r.contains("지원되지 않는 GPU 모드")));
     let v3 = hw::check_preset(&fake("Qwen4-35B-A3B", "peer", &[32, 32], None, 32), &spec);
-    assert!(v3.reasons.iter().any(|r| r.contains("지원하지 않습니다")), "사유: {:?}", v3.reasons);
+    assert!(
+        v3.reasons.iter().any(|r| r.contains("지원하지 않습니다")),
+        "사유: {:?}",
+        v3.reasons
+    );
     let v4 = hw::check_preset(&fake("Qwen3.8-Flash-Next", "single", &[], None, 32), &spec);
     assert_eq!(v4.fit, hw::Fit::Warn);
     assert!(v4.reasons.iter().any(|r| r.contains("변형 팩 확인 필요")));
-    let v5 = hw::check_preset(&fake("Qwen3.8-Flash-Next", "single", &[32], None, 512), &spec);
+    let v5 = hw::check_preset(
+        &fake("Qwen3.8-Flash-Next", "single", &[32], None, 512),
+        &spec,
+    );
     assert!(v5.reasons.iter().any(|r| r.contains("최대 문맥 초과")));
 }
 
 #[test]
 fn hw_unknown_model_excluded_conservatively() {
     let spec = healthy(vec![(32.0, Some((12, 0)))]);
-    let v = hw::check_preset(&fake("Unknown-Family-9000", "single", &[32], None, 32), &spec);
+    let v = hw::check_preset(
+        &fake("Unknown-Family-9000", "single", &[32], None, 32),
+        &spec,
+    );
     assert_eq!(v.fit, hw::Fit::No);
     assert!(v.reasons.iter().any(|r| r.contains("미확인 모델")));
 }
@@ -507,7 +696,10 @@ fn hw_manual_input_is_separate_and_validated() {
     assert_eq!(spec.source, hw::Source::Manual);
     assert_eq!(spec.cards.len(), 2);
     assert_eq!(spec.cards[1].total_gib, Some(16.0));
-    assert!(!spec.runtime_scanned, "수동 사양은 이 PC PATH를 검사하지 않습니다");
+    assert!(
+        !spec.runtime_scanned,
+        "수동 사양은 이 PC PATH를 검사하지 않습니다"
+    );
     let v = verdict_of(&all, &spec, "21");
     assert_ne!(v.fit, hw::Fit::No);
     assert!(
@@ -515,7 +707,10 @@ fn hw_manual_input_is_separate_and_validated() {
         "이 PC 자동 적용 금지 고지 필수: {:?}",
         v.reasons
     );
-    assert!(hw::parse_manual("abc", "", "", 0).is_err(), "읽을 수 없는 VRAM 값은 거부");
+    assert!(
+        hw::parse_manual("abc", "", "", 0).is_err(),
+        "읽을 수 없는 VRAM 값은 거부"
+    );
     let old_drv = hw::parse_manual("32", "256", "550.54", 0).unwrap();
     let v2 = verdict_of(&all, &old_drv, "01");
     assert_eq!(v2.fit, hw::Fit::No);
@@ -533,10 +728,19 @@ fn hw_for_goal_orders_and_excludes() {
     let vs = hw::recommend(&spec, &all);
     let picks = hw::for_goal(&vs, &all, hw::Goal::Save, 8);
     assert!(!picks.is_empty());
-    assert_eq!(picks[0].0.title, "메모리 절약", "목적 후보가 먼저 와야 합니다");
-    assert!(picks.iter().all(|(_, v)| v.fit != hw::Fit::No), "제외 항목이 후보에 섞였습니다");
+    assert_eq!(
+        picks[0].0.title, "메모리 절약",
+        "목적 후보가 먼저 와야 합니다"
+    );
+    assert!(
+        picks.iter().all(|(_, v)| v.fit != hw::Fit::No),
+        "제외 항목이 후보에 섞였습니다"
+    );
     let img = hw::for_goal(&vs, &all, hw::Goal::Image, 8);
-    assert!(img.first().map_or(true, |(p, _)| p.img), "이미지 목적 첫 후보는 이미지여야 합니다");
+    assert!(
+        img.first().map_or(true, |(p, _)| p.img),
+        "이미지 목적 첫 후보는 이미지여야 합니다"
+    );
     // 미지원 GPU에서는 후보가 0개(전부 제외)여야 한다.
     let bad = healthy(vec![(32.0, Some((7, 5)))]);
     let vs_bad = hw::recommend(&bad, &all);
@@ -570,7 +774,7 @@ fn mk_entry(tool: &str, status: &str, model: &str, metrics: &[(&str, f64)]) -> b
         model: model.into(),
         quant: Some("Q4".into()),
         engine_version: Some("0.7.2".into()),
-        gpu: "0".into(),
+        gpu: "hw1:test".into(),
         args: vec!["--max-context".into(), "8192".into()],
         metrics: metrics.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
         suggestions: Vec::new(),
@@ -581,7 +785,10 @@ fn mk_entry(tool: &str, status: &str, model: &str, metrics: &[(&str, f64)]) -> b
 #[test]
 fn bench_engine_flag_rules() {
     // 허용: 문서 플래그만, 값 형태까지 확인
-    assert_eq!(bench::validate_engine_flags("").unwrap(), Vec::<String>::new());
+    assert_eq!(
+        bench::validate_engine_flags("").unwrap(),
+        Vec::<String>::new()
+    );
     assert_eq!(
         bench::validate_engine_flags("--kv int8 --mmap --max-context 8192").unwrap(),
         vec!["--kv", "int8", "--mmap", "--max-context", "8192"]
@@ -597,7 +804,10 @@ fn bench_engine_flag_rules() {
         "\u{7}--mmap",
         "--",
     ] {
-        assert!(bench::validate_engine_flags(bad).is_err(), "거부해야 함: {bad}");
+        assert!(
+            bench::validate_engine_flags(bad).is_err(),
+            "거부해야 함: {bad}"
+        );
     }
 }
 
@@ -622,18 +832,95 @@ fn bench_validate_job_rejects_and_builds() {
     let args = bench::build_args(&job);
     let joined = args.join("|");
     assert!(joined.contains("--model|") && joined.contains("--engine|"));
-    assert!(joined.ends_with("--|--kv|int8"), "'--' 이후 엔진 인수가 끝이어야: {joined}");
+    assert!(
+        joined.ends_with("--|--kv|int8"),
+        "'--' 이후 엔진 인수가 끝이어야: {joined}"
+    );
     // 표시 형태에는 절대 경로를 넣지 않는다 (파일명만)
-    assert!(!job.args_display.join(" ").contains(':'), "{:?}", job.args_display);
+    assert!(
+        !job.args_display.join(" ").contains(':'),
+        "{:?}",
+        job.args_display
+    );
     // probe는 이 가짜 설치에 없음 → 안내와 함께 거부
-    assert!(bench::validate_job(&paths, &personal, bench::TOOL_PROBE, "models/pack.basalt", "", "", "", "900").is_err());
+    assert!(bench::validate_job(
+        &paths,
+        &personal,
+        bench::TOOL_PROBE,
+        "models/pack.basalt",
+        "",
+        "",
+        "",
+        "900"
+    )
+    .is_err());
     // 빈 모델 · 탈출 경로(파일 없음) · 시간제한 범위 · GPU·모드 입력
-    assert!(bench::validate_job(&paths, &personal, bench::TOOL_BENCH, "  ", "", "", "", "900").is_err());
-    assert!(bench::validate_job(&paths, &personal, bench::TOOL_BENCH, "../../windows/system.ini", "", "", "", "900").is_err());
-    assert!(bench::validate_job(&paths, &personal, bench::TOOL_BENCH, "models/pack.basalt", "", "", "", "5").is_err());
-    assert!(bench::validate_job(&paths, &personal, bench::TOOL_BENCH, "models/pack.basalt", "0", "", "", "abc").is_err());
-    assert!(bench::validate_job(&paths, &personal, bench::TOOL_BENCH, "models/pack.basalt", "a,b", "", "", "900").is_err());
-    assert!(bench::validate_job(&paths, &personal, bench::TOOL_BENCH, "models/pack.basalt", "", "mix", "", "900").is_err());
+    assert!(bench::validate_job(
+        &paths,
+        &personal,
+        bench::TOOL_BENCH,
+        "  ",
+        "",
+        "",
+        "",
+        "900"
+    )
+    .is_err());
+    assert!(bench::validate_job(
+        &paths,
+        &personal,
+        bench::TOOL_BENCH,
+        "../../windows/system.ini",
+        "",
+        "",
+        "",
+        "900"
+    )
+    .is_err());
+    assert!(bench::validate_job(
+        &paths,
+        &personal,
+        bench::TOOL_BENCH,
+        "models/pack.basalt",
+        "",
+        "",
+        "",
+        "5"
+    )
+    .is_err());
+    assert!(bench::validate_job(
+        &paths,
+        &personal,
+        bench::TOOL_BENCH,
+        "models/pack.basalt",
+        "0",
+        "",
+        "",
+        "abc"
+    )
+    .is_err());
+    assert!(bench::validate_job(
+        &paths,
+        &personal,
+        bench::TOOL_BENCH,
+        "models/pack.basalt",
+        "a,b",
+        "",
+        "",
+        "900"
+    )
+    .is_err());
+    assert!(bench::validate_job(
+        &paths,
+        &personal,
+        bench::TOOL_BENCH,
+        "models/pack.basalt",
+        "",
+        "mix",
+        "",
+        "900"
+    )
+    .is_err());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -677,10 +964,19 @@ fn bench_history_roundtrip_and_corrupt_file() {
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("bench-history.json");
     assert!(bench::load_history(&path).is_empty());
-    let e1 = mk_entry(bench::TOOL_BENCH, "ok", "pack.basalt", &[("decode_tps", 40.0)]);
+    let e1 = mk_entry(
+        bench::TOOL_BENCH,
+        "ok",
+        "pack.basalt",
+        &[("decode_tps", 40.0)],
+    );
     let h = bench::add_history(&path, e1.clone()).unwrap();
     assert_eq!(h.len(), 1);
-    let h = bench::add_history(&path, mk_entry(bench::TOOL_BENCH, "fail", "pack.basalt", &[])).unwrap();
+    let h = bench::add_history(
+        &path,
+        mk_entry(bench::TOOL_BENCH, "fail", "pack.basalt", &[]),
+    )
+    .unwrap();
     assert_eq!(h.len(), 2);
     let loaded = bench::load_history(&path);
     let ids = |v: &Vec<bench::Entry>| v.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
@@ -690,10 +986,10 @@ fn bench_history_roundtrip_and_corrupt_file() {
     // 파손 이력 파일은 대피시키고 빈 목록으로 시작 (크래시·침묵 실패 금지)
     fs::write(&path, "{broken json").unwrap();
     assert!(bench::load_history(&path).is_empty());
-    assert!(fs::read_dir(&dir)
-        .unwrap()
-        .filter_map(|d| d.ok())
-        .any(|d| d.file_name().to_string_lossy().starts_with("bench-history.corrupt-")));
+    assert!(fs::read_dir(&dir).unwrap().filter_map(|d| d.ok()).any(|d| d
+        .file_name()
+        .to_string_lossy()
+        .starts_with("bench-history.corrupt-")));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -709,7 +1005,12 @@ fn bench_compare_rules() {
     let other = mk_entry(bench::TOOL_BENCH, "ok", "q.basalt", &[("decode_tps", 44.0)]);
     assert!(!bench::incomparable_reasons(&base, &other).is_empty());
     assert!(bench::diffs(&base, &other).is_empty());
-    let failed = mk_entry(bench::TOOL_BENCH, "fail", "p.basalt", &[("decode_tps", 44.0)]);
+    let failed = mk_entry(
+        bench::TOOL_BENCH,
+        "fail",
+        "p.basalt",
+        &[("decode_tps", 44.0)],
+    );
     assert!(!bench::incomparable_reasons(&base, &failed).is_empty());
     // 도구 다름(bench vs probe)도 거부
     let probe = mk_entry(bench::TOOL_PROBE, "ok", "p.basalt", &[("decode_tps", 44.0)]);
@@ -719,9 +1020,21 @@ fn bench_compare_rules() {
 #[test]
 fn bench_suggestions_apply_whitelist_only() {
     let sugg = vec![
-        bench::Suggestion { key: "pool-workers".into(), value: "6".into(), from: "x".into() },
-        bench::Suggestion { key: "adapt-decay".into(), value: "0.7".into(), from: "y".into() },
-        bench::Suggestion { key: "api-key".into(), value: "secret".into(), from: "z".into() },
+        bench::Suggestion {
+            key: "pool-workers".into(),
+            value: "6".into(),
+            from: "x".into(),
+        },
+        bench::Suggestion {
+            key: "adapt-decay".into(),
+            value: "0.7".into(),
+            from: "y".into(),
+        },
+        bench::Suggestion {
+            key: "api-key".into(),
+            value: "secret".into(),
+            from: "z".into(),
+        },
     ];
     let mut cfg = json!({"engine": {"pool-workers": 4}});
     // 계획(확인 모달 표시용)에도 허용 목록만 오른다
@@ -734,7 +1047,11 @@ fn bench_suggestions_apply_whitelist_only() {
     assert_eq!(cfg["engine"]["adapt-decay"], json!(0.7));
     assert!(cfg["engine"].get("api-key").is_none());
     // 숫자 아닌 제안값은 조용히 넘긴다
-    let junk = vec![bench::Suggestion { key: "adapt-every".into(), value: "abc".into(), from: "w".into() }];
+    let junk = vec![bench::Suggestion {
+        key: "adapt-every".into(),
+        value: "abc".into(),
+        from: "w".into(),
+    }];
     assert_eq!(bench::apply_suggestions(&mut cfg, &junk), 0);
 }
 
@@ -770,4 +1087,208 @@ fn corrupt_config_emergency_restore() {
 fn bench_hm_kst_display() {
     assert_eq!(bench::hm(0.0), "09:00:00"); // unix 0 = KST 09시
     assert_eq!(bench::hm(86_399.0), "08:59:59");
+}
+
+#[test]
+fn preset_effective_values_are_scoped_to_one_model() {
+    let cfg = json!({"engine":{"max-context":8192,"vram-reserve-mib":100},"models":[{"model":"a.basalt","max-context":4096},{"model":"b.basalt"}],"server":{"port":8080}});
+    let preset = json!({"engine":{"max-context":16384,"vram-reserve-mib":200},"models":[{"model":"a.basalt","max-context":32768}]});
+    let p = presets::parse_external(&preset, "시험").unwrap();
+    let mut rows = build_rows(&Paths::new(Path::new("example")), &cfg);
+    let plan = presets::plan_apply(&p, &cfg, "a.basalt", rows[0].entry.as_ref(), true, "");
+    presets::apply_plan(&plan, &mut rows, 0).unwrap();
+    let updated = edited_config(&cfg, &rows, &form(&cfg)).unwrap();
+    assert_eq!(cfg["engine"], updated["engine"]);
+    assert_eq!(cfg["models"][1], updated["models"][1]);
+    assert_eq!(updated["models"][0]["max-context"], 32768);
+    assert_eq!(updated["models"][0]["vram-reserve-mib"], 200);
+}
+
+#[test]
+fn personal_save_validates_and_clears_temperature() {
+    let cfg = json!({"version":2});
+    let row = json!({"model":"m.basalt","temperature":0.77});
+    assert!(presets::capture_personal("test", &cfg, &row, "")
+        .unwrap()
+        .config["models"][0]
+        .get("temperature")
+        .is_none());
+    assert!(presets::capture_personal("test", &cfg, &row, "NaN").is_err());
+    assert!(
+        presets::capture_personal("test", &cfg, &json!({"model":"m","api-key":"x"}), "").is_err()
+    );
+    assert!(presets::capture_personal("test", &cfg, &json!({"gpu":"0"}), "").is_err());
+}
+
+#[test]
+fn bench_unicode_and_command_echo() {
+    let p = bench::parse_lines(&[
+        "사용한 명령 --pool-workers 99".into(),
+        "한글 출력 🎯 추천 --pool-workers 8".into(),
+    ]);
+    assert_eq!(p.suggestions.len(), 1);
+    assert_eq!(p.suggestions[0].value, "8");
+    let bad = bench::Suggestion {
+        key: "adapt-decay".into(),
+        value: "1.5".into(),
+        from: String::new(),
+    };
+    let mut cfg = json!({});
+    assert!(bench::plan_suggestions(&cfg, &[bad.clone()]).is_empty());
+    assert_eq!(bench::apply_suggestions(&mut cfg, &[bad]), 0);
+    assert_eq!(cfg, json!({}));
+}
+
+#[test]
+fn bench_comparison_checks_argument_pairs_and_hardware() {
+    let mut a = mk_entry("bench", "ok", "m", &[]);
+    a.args = vec!["--a".into(), "8".into(), "--b".into(), "2".into()];
+    let mut b = a.clone();
+    b.args.swap(1, 3);
+    assert!(!bench::incomparable_reasons(&a, &b).is_empty());
+    a.gpu.clear();
+    assert!(!bench::incomparable_reasons(&a, &a).is_empty());
+}
+
+#[test]
+fn bench_mock_child_cancel_timeout_and_error() {
+    use std::sync::{atomic::Ordering, mpsc::channel};
+    use std::time::{Duration, Instant};
+    for mode in ["cancel", "timeout", "fail"] {
+        let (tx, rx) = channel();
+        let args = vec![
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            if mode == "fail" {
+                "exit 3".into()
+            } else {
+                "Start-Sleep -Seconds 12".into()
+            },
+        ];
+        let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let stop = bench::start_process(
+            "mock".into(),
+            exe,
+            args,
+            if mode == "timeout" { 1 } else { 10 },
+            "fake".into(),
+            "".into(),
+            tx,
+        );
+        let start = Instant::now();
+        loop {
+            match rx
+                .recv_timeout(Duration::from_secs(7))
+                .expect("mock child timed out")
+            {
+                bench::Event::Started { .. } if mode == "cancel" => {
+                    stop.store(true, Ordering::Relaxed)
+                }
+                bench::Event::Done(r) => {
+                    match mode {
+                        "cancel" => assert!(matches!(r.outcome, bench::Outcome::Cancelled)),
+                        "timeout" => assert!(matches!(r.outcome, bench::Outcome::Timeout)),
+                        _ => assert_eq!(r.exit, Some(3)),
+                    }
+                    assert!(start.elapsed().as_secs() < 8);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn hw_auto_keeps_nominal_capacity_and_device_order() {
+    let mut spec = hw::Spec::unknown(hw::Source::Auto);
+    hw::parse_gpu_csv(
+        "NVIDIA GeForce RTX 5090, 12.0, 32607, 1807, 610.88\nNVIDIA GPU, 8.9, 16384, 9000, 610.88",
+        &mut spec,
+    );
+    assert_eq!(spec.cards[0].cc, Some((12, 0)));
+    assert_eq!(spec.driver.as_deref(), Some("610.88"));
+    spec.ram_total_gib = Some(191.8);
+    let p = fake("Qwen3.8-Flash-Next", "single", &[32], Some(192), 32);
+    let v = hw::check_preset(&p, &spec);
+    assert_ne!(v.fit, hw::Fit::No, "{:?}", v.reasons);
+    assert!(v.reasons.iter().any(|s| s.contains("여유 VRAM")));
+    spec.cards.swap(0, 1);
+    assert_eq!(hw::check_preset(&p, &spec).fit, hw::Fit::No);
+}
+
+#[test]
+fn bench_text_results_and_table_history() {
+    let lines = [
+        "  run 1 conv    181.0 tok/s, 1126 tokens",
+        "  run 1 struct  308.7 tok/s, 7230 tokens",
+        "  run 1 prose   170.1 tok/s, 1200 tokens",
+        "  run 1 pp16384 16676 tokens, 9612 t/s engine, 9381 t/s wall",
+        "basalt-bench  build fc721dec25  power limit 800 W",
+        "| test      |  t/s | accept % | draft len |",
+        "| --------- | ---: | -------: | --------: |",
+        "| pp16384   | 9612 |        - |         - |",
+        "| tg conv   |  181 |     73.7 |      2.36 |",
+        "| tg struct |  309 |     98.2 |      6.86 |",
+        "| tg prose  |  170 |     63.5 |      1.92 |",
+    ]
+    .map(String::from);
+    let parsed = bench::parse_lines(&lines);
+    assert_eq!(parsed.engine_version.as_deref(), Some("build fc721dec25"));
+    assert_eq!(parsed.metrics.len(), 5);
+    for (k, v) in [
+        ("decode_conv_tps", 181.),
+        ("decode_struct_tps", 308.7),
+        ("decode_prose_tps", 170.1),
+        ("prefill_tok_s", 9612.),
+        ("prefill_wall_tps", 9381.),
+    ] {
+        assert!(parsed.metrics.contains(&(k.into(), v)));
+    }
+    let table = bench::parse_lines(&lines[5..]);
+    assert!(table.metrics.contains(&("decode_struct_tps".into(), 309.)));
+    let dir = std::env::temp_dir().join(format!("basalt-history-review-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("history.json");
+    let mut old = mk_entry("bench", "ok", "test.basalt", &[]);
+    old.raw_tail = lines.to_vec();
+    bench::add_history(&path, old).unwrap();
+    let original = fs::read(&path).unwrap();
+    assert!(bench::load_history(&path)[0]
+        .decode_summary()
+        .unwrap()
+        .contains("구조화 308.7"));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn preset_dropdown_options_match_actual_candidates() {
+    let all = catalog();
+    let opts = presets::filter_options(&all);
+    let mut f = presets::Filters::default();
+    for (id, values) in [
+        &opts.families,
+        &opts.packs,
+        &opts.gpus,
+        &opts.rams,
+        &opts.uses,
+    ]
+    .iter()
+    .enumerate()
+    {
+        for i in 1..=values.len() {
+            f.select(id, i);
+            let count = presets::filter_presets(&all, &f, &[], &opts).len();
+            assert!(count > 0 && count < all.len());
+        }
+        f.select(id, 0);
+        assert_eq!(presets::filter_presets(&all, &f, &[], &opts).len(), 51);
+    }
+    f.select(1, 3);
+    f.select(0, 2);
+    assert_eq!(f.pack, 0);
 }
