@@ -1,0 +1,21 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "models/ERNIE-5.5-Flash-Preview-MXFP4.basalt",
+      "gpu": "0,1",
+      "max-context": 262144,
+      "gpu-mode": "peer",
+      "kv": "fp8",
+      "ram-reserve-mib": 24576,
+      "spec": 8
+    }
+  ],
+  "engine": {
+    "peer-reserve-mib": 350
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  }
+}

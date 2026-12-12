@@ -1,0 +1,26 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "gpu": "0",
+      "kv": "int8",
+      "model": "models/Qwen3.8-FN-NVFP4-DQ8-KO.basalt",
+      "alias": "Qwen3.8-FN-NVFP4-DQ8-KO",
+      "temperature": 0.8
+    }
+  ],
+  "engine": {
+    "max-context": 131072,
+    "resident-experts": true,
+    "expert-cache": "auto",
+    "ram-reserve-mib": 8192,
+    "vram-reserve-mib": 2048,
+    "spec": 16,
+    "vision": "dynamic"
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "request-lines": true
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "models/GLM5.3-Flash-UD-IQ1_S.basalt",
+      "gpu": "0",
+      "max-context": 32768
+    }
+  ],
+  "engine": {},
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  }
+}

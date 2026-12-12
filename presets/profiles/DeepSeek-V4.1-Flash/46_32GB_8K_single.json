@@ -1,0 +1,16 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "models/DeepSeek-V4.1-Flash-1017-STQ-FullLoopCoda.basalt",
+      "gpu": "0",
+      "max-context": 8192,
+      "kv": "fp8"
+    }
+  ],
+  "engine": {},
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  }
+}

@@ -1,46 +1,49 @@
-# Basalt Server Manager GUI
+# Basalt 서버 관리자 v1.2.0
 
-A native Windows desktop app for managing a local [Basalt](https://github.com) inference engine installation: start/stop the server, pick models, edit settings, and watch resources — all from one dark-themed window. Built with **Rust** and [GPUI](https://github.com/zed-industries/gpui).
+Windows용 Rust / GPUI 앱입니다. 설치 폴더에 있는 Basalt 서버와 모델을 관리합니다.
 
-![Dashboard](assets/dashboard.png)
+## 사용법
 
-Downloads for Windows x64 are on the [releases page](../../releases).
+1. 처음 실행하면 저장된 설치 경로를 확인하고, 필요하면 자동으로 찾습니다. 직접 지정하려면 **경로 및 패키지**에서 `bin\basalt.exe`가 있는 폴더를 적용하세요. GUI 전용 경로는 `%APPDATA%\BasaltGUI\settings.json`에 저장합니다.
+2. 모델 파일 이름을 눌러 사용할 모델을 선택합니다. 별칭과 온도는 해당 값을 눌러 바꿉니다. 편집 창에서 Enter로 확인하고 Esc로 취소합니다.
+3. **설정 저장**은 변경 내용을 `basalt_config.json`에 기록합니다. 쓰기 전 백업을 남기며, 실행 중인 서버에는 재시작 후 반영됩니다. 서버 시작과 재시작도 먼저 설정을 저장합니다(재시작은 확인 모달을 거칩니다).
+4. **프리셋**: 내장 카탈로그 51종(현재 설정 1 / 문서 예시 3 / 설계안 47)을 검색·비교해 선택 모델 하나의 편집 초안에만 반영합니다. **설정 저장을 누르기 전까지는 파일이 바뀌지 않습니다.** 개인 프리셋은 개인 폴더에 저장되며 목록 최상단에 표시됩니다.
+5. **사양 추천**: 이 PC의 GPU·CPU·RAM·드라이버·CUDA를 백그라운드로 감지해 목적별 프리셋 후보를 추천합니다. 수동 사양 입력은 분리되어 있고 이 PC에 자동 적용되지 않습니다.
+6. **백업 복원**: 이 GUI가 설정 저장 시 남긴 백업에서 시점을 골라 되돌립니다.
+7. **실측·최적화·복구**: 이 PC에서 basalt-bench/probe를 직접 돌려 속도를 재고, probe 제안을 초안에 반영하고, 마지막 정상 설정으로 복귀합니다. 서버가 떠 있는 중에는 시작하지 않습니다(GPU 충돌 방지).
+8. **고급 설정**에서 전문가 캐시, 동시 실행 수, RAM 예약 등을 조정합니다. 컨텍스트와 VRAM 예약을 비워 두면 Basalt 기본값을 사용합니다. Vision은 off, dynamic, cpu 또는 GPU 번호를 받습니다. `engine.spec`은 전문가 수가 아니라 추측 디코딩(MTP)의 동시 검증 토큰 수입니다(0/1=끄기, 기본 8~16).
+9. **Hermes 실행**은 별도 콘솔에서 Hermes를 실행합니다. 서버 연결 주소는 Hermes에서 설정합니다. 패키지 검사는 **경로 및 패키지**에서 요청할 때만 실행합니다.
 
-## Features
+## 동작 범위
 
-- **Server control** — start, stop, and restart the Basalt server; auto-detects an already-running instance on the configured port. Confirmation dialogs for destructive actions.
-- **Model picker** — lists models available to the server; click a card to edit its alias or sampling temperature (written back to the server config on save).
-- **Settings editor** — edit `basalt_config.json` values (model, host/port, VRAM reserve, ...) from the GUI; applied on *Save* or *Restart*.
-- **Dependency manager** — scans `requirements.txt`, shows what is installed vs. required, and reinstalls missing Python dependencies.
-- **Live log tail** — tails the last lines of the server's stdout, scrollable in-app.
-- **Resource meters** — CPU, memory, VRAM and GPU utilization (via `nvidia-smi`), TCP listener status, server uptime, disk space.
-- **Zero-install friendly** — single `.exe`, no runtime dependencies beyond Windows.
+- v2 JSON 설정을 편집합니다. 파일에 주석이 있거나 구조가 잘못된 경우, 또는 열어 둔 사이 외부에서 값이 바뀐 경우 저장을 중단합니다. 변경 전 백업은 기존 설정 파일 옆에 보관됩니다.
+- 로컬 IPv4와 localhost를 사용합니다. 중지와 재시작은 포트, Basalt 상태 응답, 해당 설치의 설정 파일 경로를 확인합니다. 확인할 수 없는 서버는 강제 종료하지 않습니다.
+- 창을 닫아도 서버는 계속 실행됩니다. 이 창에서 시작한 서버의 로그를 최대 4,000줄까지 유지합니다(기존 서버에 연결만 한 경우 로그 0줄은 정상). 긴 줄의 전체 내용은 로그 폴더에서 확인하세요.
+- GPU 자원 표시는 nvidia-smi가 반환하는 첫 번째 GPU 기준입니다. Prefill과 Decode는 최근 3분 이내 요청의 처리 속도를 표시합니다.
+- Windows 10/11 x64 및 Basalt 설치가 필요합니다.
 
-## How it finds Basalt
+## 빌드와 테스트
 
-On first launch the app searches for a Basalt installation root (a folder containing `basalt_config.json` and the engine binaries). Your choice is persisted next to the executable; if nothing is found it falls back to the folder containing the `.exe`.
+Rust stable MSVC 및 Windows SDK 환경에서 실행합니다. `presets/` 폴더는 `src/`와 같은 수준(rs_app/presets)에 있어야 합니다(빌드 시 카탈로그 컴파일 포함).
 
-## Requirements
-
-- Windows 10/11 (x64)
-- A local Basalt engine installation
-- An NVIDIA GPU with `nvidia-smi` on `PATH` (for the GPU meters; everything else works without it)
-
-## Build
-
-```sh
-# Rust stable toolchain required
-cargo build --release
-# binary: target/release/basalt_gui_rs.exe
+```powershell
+cargo test --release --locked
+cargo build --release --locked
 ```
 
-The window icon is embedded at build time via `winresource` (`build.rs` + `basalt_gui.ico`).
+실행 파일은 `target\release\basalt_gui_rs.exe`입니다. 배포 시 파일명에 버전을 붙여 `basalt_gui_rs_v1.2.0.exe`로 배포합니다. 선택적으로 테스트 전에 환경 변수 `BASALT_TEST_ROOT`에 로컬 설치 경로를 지정하면 실제 설정의 읽기 및 변환과 패키지 검사도 수행합니다. 실제 서버를 시작하거나 중지하지 않습니다.
 
-## Notes
+## 알고 한계 (v1.2.0 기준)
 
-- Servers launched by the GUI run detached — closing the app does not stop the server.
-- The log card tails stdout of servers started **by this GUI instance**; it does not persist log history across GUI restarts.
+- 기본 창너비(1180px)에서는 툴바 버튼 11개 중 오른쪽 몇 개가 잘려 보입니다. 창을 약 1600px 이상으로 넓히면 전부 보입니다. 좁은 창 대응(탭 순서 재정렬·줄바꿈)은 다음 릴리스 예정입니다.
+- 사양 추천과 프리셋 설계안은 문서(docs/models, docs/configuration) 기반이며 실제 장비 실측으로 검증되지 않았습니다. 실측은 `실측·최적화·복구`로 직접 수행하세요.
+- 프리셋 카탈로그의 '현재 설정'은 작성 당시 스냅샷이라 실제 PC와 다를 수 있습니다.
 
-## License
+## 검증 결과 (2026-12-13)
 
-MIT — see [LICENSE](LICENSE).
+- `cargo test --offline`: 36 passed / 0 failed (debug·release 각각 재현 확인)
+- 카탈로그 51종 완전 로드, 손상 항목 격리, 중복 코드 수정, 개인 프리셋 왕복, 설정 저장 시 서버 경로·별칭·미선택 모델 보존, 백업 복원 회귀 테스트 포함
+- 실행/렌더 실기 확인(RTX 5090, 125% DPI): 한글 깨짐·위젯 겹침 0건, 실측 지표(Prefill/Decode) 갱신 정상
+- 자동화 미검증: 프리셋/사양/실측 패널의 열림 상태 화면(입력 주입이 GPUI에 무시되어 자동 검증 불가) — 수동 클릭 확인 권장
+
+MIT 라이선스는 LICENSE를 참조하세요.

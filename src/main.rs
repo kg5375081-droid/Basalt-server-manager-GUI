@@ -2,8 +2,12 @@
 
 mod basalt;
 mod win;
+mod presets;
+mod hw;
+mod bench;
 
 use basalt::*;
+use presets::Preset;
 use gpui::prelude::*;
 use gpui::*;
 use serde_json::Value;
@@ -40,12 +44,13 @@ fn col(hex: u32, a: f32) -> Hsla {
 
 // ---------------- 백그라운드 이벤트 ----------------
 enum Ev {
-    Status(Option<Value>),
+    Status(String, String, Option<Value>),
     Res(Option<f64>, Option<(f64, f64)>, Option<(f64, f64, f64)>),
     LogReset(Option<PathBuf>),
     LogAppend(Vec<String>),
-    Busy(bool),
+    Finished(Result<(), String>),
     Deps(String, Vec<String>),
+    Hw(hw::Detect),
 }
 
 struct Shared {
@@ -69,16 +74,14 @@ fn spawn_workers(tx: Sender<Ev>, sh: Arc<Mutex<Shared>>, busy: Arc<AtomicBool>) 
             let port_n = port.parse::<u16>().unwrap_or(0);
             if !busy.load(Ordering::Relaxed) {
                 let snap = poll_status(&host, port_n);
-                if tx.send(Ev::Status(snap)).is_err() {
+                if tx.send(Ev::Status(host, port, snap)).is_err() {
                     return;
                 }
             }
             let until = Instant::now() + Duration::from_secs(4);
             while Instant::now() < until {
                 thread::sleep(Duration::from_millis(150));
-                if busy.load(Ordering::Relaxed) {
-                    break;
-                }
+
                 let wake = {
                     let mut g = sh.lock().unwrap();
                     if g.wake {
@@ -105,7 +108,7 @@ fn spawn_workers(tx: Sender<Ev>, sh: Arc<Mutex<Shared>>, busy: Arc<AtomicBool>) 
                 let cur = win::cpu_times().unwrap_or(prev);
                 let cpu = Some(win::cpu_busy_frac(prev, cur) * 100.0);
                 prev = cur;
-                let ram = win::memory().map(|(t, a)| ((t - a) / 1e9, t / 1e9));
+                let ram = win::memory().map(|(t, a)| ((t - a) / 1073741824., t / 1073741824.));
                 if tick % 2 == 0 {
                     gpu = read_gpu();
                 }
@@ -134,6 +137,9 @@ fn spawn_workers(tx: Sender<Ev>, sh: Arc<Mutex<Shared>>, busy: Arc<AtomicBool>) 
             let len = md.len();
             if len < pos {
                 let mut g = sh.lock().unwrap();
+                if g.log_path.as_ref() != Some(&p) {
+                    continue;
+                }
                 g.log_pos = 0;
                 if tx.send(Ev::LogReset(Some(p.clone()))).is_err() {
                     return;
@@ -144,17 +150,18 @@ fn spawn_workers(tx: Sender<Ev>, sh: Arc<Mutex<Shared>>, busy: Arc<AtomicBool>) 
                 if f.seek(SeekFrom::Start(pos)).is_err() {
                     continue;
                 }
-                let mut chunk = String::new();
-                if f.read_to_string(&mut chunk).is_err() {
+                let mut bytes = Vec::new();
+                if f.take(len - pos).read_to_end(&mut bytes).is_err() {
                     continue;
                 }
-                let lines: Vec<String> = chunk
-                    .lines()
-                    .map(|l| l.to_string())
-                    .collect();
+                let chunk = String::from_utf8_lossy(&bytes);
+                let lines: Vec<String> = chunk.lines().map(|l| l.to_string()).collect();
                 {
                     let mut g = sh.lock().unwrap();
-                    g.log_pos = len;
+                    if g.log_path.as_ref() != Some(&p) {
+                        continue;
+                    }
+                    g.log_pos = pos + bytes.len() as u64;
                 }
                 if !lines.is_empty() && tx.send(Ev::LogAppend(lines)).is_err() {
                     return;
@@ -177,7 +184,12 @@ fn read_gpu() -> Option<(f64, f64, f64)> {
         return None;
     }
     let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-    let parts: Vec<f64> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+    let parts: Vec<f64> = s
+        .lines()
+        .next()?
+        .split(',')
+        .map(|p| p.trim().parse().ok())
+        .collect::<Option<_>>()?;
     if parts.len() < 3 {
         return None;
     }
@@ -194,6 +206,14 @@ enum Field {
     Vram,
     Req,
     Hermes,
+    Preset,
+    ManualGpu,
+    ManualRam,
+    ManualDriver,
+    BenchFlags,
+    BenchGpu,
+    BenchGpuMode,
+    BenchTimeout,
 }
 
 #[derive(Clone, Copy)]
@@ -206,9 +226,16 @@ enum ConfirmKind {
 #[derive(Clone)]
 enum Modal {
     Confirm { kind: ConfirmKind },
-    EditRow { idx: usize, alias_mode: bool, value: String },
+    EditRow { idx: usize, alias_mode: bool },
     CfgEdit { path: String, label: String },
     Note { text: String },
+    PresetDetail { code: String },
+    PresetApply { code: String, target: usize },
+    PresetSave,
+    Restore { sel: usize },
+    // v1.2 3단계: 측정·최적화·복구 확인 모달
+    Optimize { sugg: Vec<bench::Suggestion> },
+    LastGoodRestore,
 }
 
 pub struct Dash {
@@ -222,7 +249,18 @@ pub struct Dash {
     adv_open: bool,
     pick_rx: Option<Receiver<String>>,
     pick_pending: bool,
-    vision: String,
+    pick_import: bool,
+    preset_open: bool,
+    catalog: Vec<Preset>,
+    personal: Vec<Preset>,
+    favorites: Vec<String>,
+    p_filter: presets::Filters,
+    p_target: usize,
+    backups: Vec<PathBuf>,
+    tools_open: bool,
+    scanning: bool,
+    original: Value,
+    edit_error: String,
     focus: Option<Field>,
     blink: bool,
     scroll: ScrollHandle,
@@ -260,9 +298,61 @@ pub struct Dash {
     caret: Vec<usize>,
     marked: Vec<String>,
     edit_buf: String,
+    // ---- v1.2 2단계: 사양 감지와 추천 ----
+    hw: Option<hw::Detect>,       // None = 아직 감지 전('확인 불가'로 표시)
+    hw_open: bool,                // 사양·추천 카드 열림
+    hw_manual: bool,              // false = 이 PC 자동 감지 / true = 다른 PC 수동 입력(분리)
+    hw_goal: usize,               // hw::GOALS 인덱스
+    hw_arch: usize,               // 수동 입력 아키텍처: 0=sm_120 / 1=sm_89 / 2=확인 불가
+    hw_show_excl: bool,           // 제외 목록 펼침
+    m_gpu: String,                // 수동: 카드별 VRAM GiB "32, 16" (총합 금지 — 순서 = GPU 순서)
+    m_ram: String,                // 수동: RAM GiB
+    m_drv: String,                // 수동: 드라이버 분기 (예: 591.86)
+    // ---- v1.2 3단계: 로컬 실측량 · 자동 최적화 · 복구 ----
+    bench_open: bool,
+    bench_tool: usize,            // 0 = basalt-bench / 1 = basalt-probe
+    bench_model: usize,           // rows 인덱스
+    bench_flags: String,          // 슬롯 12: '--' 이후 엔진 플래그 (문서 화이트리스트만)
+    bench_gpu: String,            // 슬롯 13: 번호 나열 또는 'all'
+    bench_gpu_mode: String,       // 슬롯 14: peer / split (비우면 자동)
+    bench_timeout: String,        // 슬롯 15: 시간 제한 초
+    bench_out: String,            // 실측량 출력 창 (원시 로그 — 해석 실패 시 이것만 남는다)
+    bench_lines: usize,
+    bench_run: Option<Arc<AtomicBool>>, // 취소 플래그 (방금 자기가 만든 프로세스만 겨냥)
+    bench_pid: u32,
+    bench_hist: Vec<bench::Entry>,
+    brx: Receiver<bench::Event>,
+    btx: Sender<bench::Event>,
+    pending_good: Option<Value>,  // 방금 저장·기동한 설정 (서버 응답 시 last_good로 확정)
+    last_good: Option<bench::LastGood>, // 마지막 정상 설정 (복귀 지점)
 }
 
 impl Dash {
+    /// 순환 필터 버튼: 클릭할 때마다 (전체 → 옵션1 → … → 전체)로 돌아간다.
+    fn cycle_filter(
+        &self,
+        id: &str,
+        label: &str,
+        cur: usize,
+        options: Vec<String>,
+        _get: impl Fn(&Dash) -> usize + 'static,
+        set: impl Fn(&mut Dash, usize) + 'static,
+        cx: &mut Context<Dash>,
+    ) -> AnyElement {
+        let shown = match options.get(cur.saturating_sub(1)) {
+            Some(v) if cur != 0 => format!("{label}: {v}"),
+            _ => format!("{label}: 전체"),
+        };
+        let next = (cur + 1) % (options.len() + 1);
+        pbtn(
+            id.to_string(),
+            shown,
+            TEXT_SUB,
+            cur != 0,
+            cx.listener(move |this, _, _, _| set(this, next)),
+        )
+    }
+
     fn new(cx: &mut App) -> Dash {
         let settings = load_settings();
         let saved = settings
@@ -293,11 +383,24 @@ impl Dash {
         if let Some(n) = note {
             logs.push_back(format!("[GUI] {n}"));
         }
-        let rows = build_rows(&paths, &cfg, &[]);
+        let rows = build_rows(&paths, &cfg);
+        // v1.2: 내장 카탈로그 + 개인 프리셋 (모두 데이터로만 로드; 손상 항목은 로그로 남긴다)
+        let (catalog, mut preset_warns) = presets::parse_catalog(presets::CATALOG_JSON);
+        let (store, mut personal_warns) = presets::load_personal(&personal_dir());
+        preset_warns.append(&mut personal_warns);
+        for w in preset_warns {
+            logs.push_back(format!("[GUI] {w}"));
+        }
+        let personal = store.presets;
+        let favorites = store.favorites;
         let (tx, rx) = channel();
         let shared = Arc::new(Mutex::new(Shared {
             paths: paths.clone(),
-            host: srv.get("host").and_then(Value::as_str).unwrap_or("127.0.0.1").to_string(),
+            host: srv
+                .get("host")
+                .and_then(Value::as_str)
+                .unwrap_or("127.0.0.1")
+                .to_string(),
             port: srv
                 .get("port")
                 .map(|p| p.to_string().trim_matches('"').to_string())
@@ -308,9 +411,24 @@ impl Dash {
         }));
         let busy_flag = Arc::new(AtomicBool::new(false));
         spawn_workers(tx.clone(), shared.clone(), busy_flag.clone());
-        let mut d = Dash {
+        // v1.2 2단계: 화면 시작 시 이 PC 사양 백그라운드 감지 1회 (읽기 조회만 — 결과 Ev::Hw로 수신)
+        {
+            let tx0 = tx.clone();
+            thread::spawn(move || {
+                let d = hw::detect();
+                let _ = tx0.send(Ev::Hw(d));
+            });
+        }
+        // v1.2 3단계: 실측량 이벤트 채널 + 지역 이력 (개인 폴더 · 외부 전송 없음)
+        let (btx, brx) = channel::<bench::Event>();
+        let bench_hist = bench::load_history(&basalt::personal_dir().join("bench-history.json"));
+        Dash {
             base: base_path.to_string_lossy().into_owned(),
-            host: srv.get("host").and_then(Value::as_str).unwrap_or("127.0.0.1").to_string(),
+            host: srv
+                .get("host")
+                .and_then(Value::as_str)
+                .unwrap_or("127.0.0.1")
+                .to_string(),
             port: srv
                 .get("port")
                 .map(|p| p.to_string().trim_matches('"').to_string())
@@ -318,11 +436,11 @@ impl Dash {
             ctx: eng
                 .get("max-context")
                 .map(|v| v.to_string().trim_matches('"').to_string())
-                .unwrap_or_else(|| "65536".into()),
+                .unwrap_or_else(|| "".into()),
             vram: eng
                 .get("vram-reserve-mib")
                 .map(|v| v.to_string().trim_matches('"').to_string())
-                .unwrap_or_else(|| "4096".into()),
+                .unwrap_or_else(|| "".into()),
             req,
             hermes_path: settings
                 .get("hermes")
@@ -332,11 +450,18 @@ impl Dash {
             adv_open: false,
             pick_rx: None,
             pick_pending: false,
-            vision: eng
-                .get("vision")
-                .and_then(Value::as_str)
-                .unwrap_or("dynamic")
-                .to_string(),
+            pick_import: false,
+            preset_open: false,
+            catalog,
+            personal,
+            favorites,
+            p_filter: presets::Filters::default(),
+            p_target: 0,
+            backups: Vec::new(),
+            original: cfg.clone(),
+            tools_open: !is_basalt_root(&base_path),
+            scanning: false,
+            edit_error: String::new(),
             focus: None,
             blink: true,
             scroll: ScrollHandle::new(),
@@ -362,7 +487,7 @@ impl Dash {
             logs,
             tail_skip: 0,
             busy: false,
-            deps_msg: "대기 중…".into(),
+            deps_msg: "검사를 누르면 Python 패키지 버전을 확인합니다.".into(),
             deps_lines: Vec::new(),
             modal: None,
             was_up: None,
@@ -370,13 +495,36 @@ impl Dash {
             tx,
             shared,
             busy_flag,
-            slot_handles: (0..8).map(|_| cx.focus_handle()).collect(),
-            caret: vec![0; 8],
-            marked: vec![String::new(); 8],
+            slot_handles: (0..16).map(|_| cx.focus_handle()).collect(),
+            caret: vec![0; 16],
+            marked: vec![String::new(); 16],
             edit_buf: String::new(),
-        };
-        d.scan_deps();
-        d
+            hw: None,
+            hw_open: false,
+            hw_manual: false,
+            hw_goal: 0,
+            hw_arch: 0,
+            hw_show_excl: false,
+            m_gpu: String::new(),
+            m_ram: String::new(),
+            m_drv: String::new(),
+            bench_open: false,
+            bench_tool: 0,
+            bench_model: 0,
+            bench_flags: String::new(),
+            bench_gpu: String::new(),
+            bench_gpu_mode: String::new(),
+            bench_timeout: "900".into(),
+            bench_out: String::new(),
+            bench_lines: 0,
+            bench_run: None,
+            bench_pid: 0,
+            bench_hist,
+            brx,
+            btx,
+            pending_good: None,
+            last_good: None,
+        }
     }
 
     // ---------------- 유틸 ----------------
@@ -390,8 +538,6 @@ impl Dash {
             port: self.port.clone(),
             ctx: self.ctx.clone(),
             vram: self.vram.clone(),
-            vision: self.vision.clone(),
-            req: self.req.clone(),
         }
     }
 
@@ -413,16 +559,21 @@ impl Dash {
         g.wake = true;
     }
 
-    fn field_mut(&mut self, f: Field) -> &mut String {
-        match f {
-            Field::Base => &mut self.base,
-            Field::Host => &mut self.host,
-            Field::Port => &mut self.port,
-            Field::Ctx => &mut self.ctx,
-            Field::Vram => &mut self.vram,
-            Field::Req => &mut self.req,
-            Field::Hermes => &mut self.hermes_path,
+    fn displayed_input(&self, slot: usize) -> String {
+        let value = self.slot_text(slot);
+        if self.slot_of_focus() != Some(slot) {
+            return value.to_owned();
         }
+        let mut out = value.to_owned();
+        let mut pos = self.caret[slot].min(utf16len(value));
+        let cursor = if self.blink { "▏" } else { " " };
+        splice_utf16(
+            &mut out,
+            pos..pos,
+            &format!("{}{cursor}", self.marked[slot]),
+            &mut pos,
+        );
+        out
     }
 
     fn slot_text(&self, s: usize) -> &str {
@@ -434,10 +585,17 @@ impl Dash {
             4 => &self.vram,
             5 => &self.req,
             7 => &self.hermes_path,
+            8 => &self.p_filter.q,
+            9 => &self.m_gpu,
+            10 => &self.m_ram,
+            11 => &self.m_drv,
+            12 => &self.bench_flags,
+            13 => &self.bench_gpu,
+            14 => &self.bench_gpu_mode,
+            15 => &self.bench_timeout,
             _ => &self.edit_buf,
         }
     }
-
     fn slot_text_mut(&mut self, s: usize) -> &mut String {
         match s {
             0 => &mut self.base,
@@ -447,6 +605,14 @@ impl Dash {
             4 => &mut self.vram,
             5 => &mut self.req,
             7 => &mut self.hermes_path,
+            8 => &mut self.p_filter.q,
+            9 => &mut self.m_gpu,
+            10 => &mut self.m_ram,
+            11 => &mut self.m_drv,
+            12 => &mut self.bench_flags,
+            13 => &mut self.bench_gpu,
+            14 => &mut self.bench_gpu_mode,
+            15 => &mut self.bench_timeout,
             _ => &mut self.edit_buf,
         }
     }
@@ -456,6 +622,15 @@ impl Dash {
             Ok(p) => self.push_log(&format!("[GUI] Hermes 실행 요청: {p}")),
             Err(e) => self.modal = Some(Modal::Note { text: e }),
         }
+    }
+
+    /// 이 PC 사양 재감지 (백그라운드 스레드 — 드라이버 상태 읽기만 하고 서버·엔진에 손대지 않는다).
+    fn re_hw(&mut self) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let d = hw::detect();
+            let _ = tx.send(Ev::Hw(d));
+        });
     }
 
     // ---------------- 동작 ----------------
@@ -476,7 +651,14 @@ impl Dash {
     }
 
     fn do_apply_path(&mut self) {
-        let raw = self.base.trim().trim_matches('"').trim_end_matches(['\\', '/']);
+        if self.busy || self.scanning {
+            return;
+        }
+        let raw = self
+            .base
+            .trim()
+            .trim_matches('"')
+            .trim_end_matches(['\\', '/']);
         let pb = PathBuf::from(raw);
         if !is_basalt_root(&pb) {
             self.modal = Some(Modal::Note {
@@ -487,26 +669,11 @@ impl Dash {
             });
             return;
         }
-        let hp = self
-            .hermes_path
-            .trim()
-            .trim_matches('"')
-            .trim_end_matches(['\\', '/'])
-            .to_string();
-        if !hp.is_empty() && !is_hermes_dir(Path::new(&hp)) {
-            self.modal = Some(Modal::Note {
-                text: format!(
-                    "Hermes 폴더가 아니에요:\n{hp}\n\nhermes.exe(또는 bin\\hermes.exe)가 있는 폴더를 지정해주세요.\n비워 두면 자동 탐색을 사용해요."
-                ),
-            });
+        self.base = pb.to_string_lossy().into_owned();
+        if self.paths().base == pb {
+            save_setting("root", &self.base);
+            self.push_log("[GUI] 현재 설치 경로를 확인했습니다.");
             return;
-        }
-        save_setting("hermes", &hp);
-        {
-            let g = self.shared.lock().unwrap();
-            if g.paths.base == pb {
-                return;
-            }
         }
         let paths = Paths::new(&pb);
         let (cfg, note) = load_config(&paths);
@@ -531,158 +698,161 @@ impl Dash {
         self.base = paths.base.to_string_lossy().into_owned();
         self.host = g_host(&srv);
         self.port = g_num(&srv, "port", "8080");
-        self.ctx = g_num(&eng, "max-context", "65536");
-        self.vram = g_num(&eng, "vram-reserve-mib", "4096");
-        self.vision = eng
-            .get("vision")
-            .and_then(Value::as_str)
-            .unwrap_or("dynamic")
-            .to_string();
+        self.ctx = g_num(&eng, "max-context", "");
+        self.vram = g_num(&eng, "vram-reserve-mib", "");
+        self.original = cfg.clone();
         self.cfg = cfg;
-        self.rows = build_rows(&paths, &self.cfg, &[]);
+        self.rows = build_rows(&paths, &self.cfg);
         if let Some(n) = note {
             self.push_log(&format!("[GUI] {n}"));
         }
-        self.push_log(&format!("[GUI] Basalt 경로 적용: {}  (다음 실행 시에도 유지됨)", self.base));
-        self.scan_deps();
+        self.push_log(&format!(
+            "[GUI] Basalt 경로 적용: {}  (다음 실행 시에도 유지됨)",
+            self.base
+        ));
+        self.deps_lines.clear();
+        self.deps_msg = "설치 경로 변경됨 · 다시 검사하세요.".into();
+        self.was_up = None;
+        self.up = false;
+        self.status_label = "확인 중…".into();
+        self.shared.lock().unwrap().wake = true;
     }
 
-    fn save_cfg(&mut self) -> Result<(), String> {
+    fn apply_hermes(&mut self) -> bool {
+        let hp = self.hermes_path.trim().trim_matches('"').to_owned();
+        if !hp.is_empty() && !is_hermes_dir(Path::new(&hp)) {
+            self.modal = Some(Modal::Note {
+                text: "hermes.exe가 있는 폴더를 선택하세요. 비워 두면 자동으로 찾습니다.".into(),
+            });
+            return false;
+        }
+        self.hermes_path = hp;
+        save_setting("hermes", &self.hermes_path);
+        self.push_log("[GUI] Hermes 경로를 저장했습니다.");
+        true
+    }
+
+    fn save_cfg(&mut self) -> Result<bool, String> {
         let paths = self.paths();
-        let form = self.form();
-        let rows = self.rows.clone();
-        save_config(&paths, &self.cfg, &rows, &form)?;
-        let (cfg, _) = load_config(&paths);
-        self.cfg = cfg;
-        self.rows = build_rows(&paths, &self.cfg, &self.rows);
+        if !is_basalt_root(&paths.base)
+            || Path::new(self.base.trim().trim_matches('"')) != paths.base
+        {
+            return Err("먼저 Basalt 설치 경로를 확인하고 적용하세요.".into());
+        }
+        let updated = edited_config(&self.cfg, &self.rows, &self.form())?;
+        let changed = save_config(&paths, &self.original, &updated)?;
+        self.original = updated.clone();
+        self.cfg = updated;
+        self.host = g_host(&self.cfg["server"]);
+        self.port = g_num(&self.cfg["server"], "port", "8080");
+        if !self.up {
+            self.use_saved_endpoint();
+        }
+        Ok(changed)
+    }
+
+    fn use_saved_endpoint(&self) {
         let mut g = self.shared.lock().unwrap();
-        g.host = self.host.clone();
-        g.port = self.port.clone();
-        Ok(())
+        g.host = g_host(&self.original["server"]);
+        g.port = g_num(&self.original["server"], "port", "8080");
+        g.wake = true;
     }
 
     fn do_save_only(&mut self) {
         match self.save_cfg() {
-            Ok(()) => self.push_log("[GUI] 설정 저장 완료 (백업 생성됨)"),
-            Err(e) => self.modal = Some(Modal::Note { text: format!("저장 실패: {e}") }),
+            Ok(true) => self.push_log("[GUI] 설정 저장 완료 · 다음 서버 시작 시 적용됩니다."),
+            Ok(false) => self.push_log("[GUI] 변경된 설정이 없습니다."),
+            Err(text) => self.modal = Some(Modal::Note { text }),
         }
-    }
-
-    fn do_start(&mut self) {
-        if self.busy {
-            return;
-        }
-        let paths = self.paths();
-        if !is_basalt_root(&paths.base) {
-            self.modal = Some(Modal::Note {
-                text: format!("Basalt 설치를 확인할 수 없어요:\n{}", paths.base.display()),
-            });
-            return;
-        }
-        if let Err(e) = self.save_cfg() {
-            self.modal = Some(Modal::Note { text: format!("저장 실패: {e}") });
-            return;
-        }
-        if poll_status(&self.host, self.port.parse().unwrap_or(0)).is_some() {
-            self.modal = Some(Modal::Note {
-                text: format!(
-                    "http://{}:{} 에 이미 Basalt 서버가 있어요.\n새 설정을 적용하려면 '재시작'을 사용하세요.",
-                    self.host, self.port
-                ),
-            });
-            return;
-        }
-        self.set_busy(true, "서버 시작 중…");
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            match start_server(&paths) {
-                Ok(lp) => {
-                    let _ = tx.send(Ev::LogReset(Some(lp.clone())));
-                    let _ = tx.send(Ev::LogAppend(vec![format!(
-                        "[GUI] 서버 시작 — 로그: {}",
-                        lp.display()
-                    )]));
-                }
-                Err(e) => {
-                    for ln in e.lines() {
-                        let _ = tx.send(Ev::LogAppend(vec![format!("[GUI] {ln}")]));
-                    }
-                }
-            }
-            let _ = tx.send(Ev::Busy(false));
-        });
-    }
-
-    fn begin_stop(&mut self) {
-        if self.busy {
-            return;
-        }
-        self.set_busy(true, "서버 중지 중…");
-        let tx = self.tx.clone();
-        let sh = self.shared.clone();
-        thread::spawn(move || {
-            stop_server();
-            thread::sleep(Duration::from_millis(3000));
-            sh.lock().unwrap().wake = true;
-            let _ = tx.send(Ev::LogAppend(vec!["[GUI] 중지 명령 완료".into()]));
-            let _ = tx.send(Ev::Busy(false));
-        });
-    }
-
-    fn begin_restart(&mut self) {
-        if self.busy {
-            return;
-        }
-        if let Err(e) = self.save_cfg() {
-            self.modal = Some(Modal::Note { text: format!("저장 실패: {e}") });
-            return;
-        }
-        self.set_busy(true, "재시작 중…");
-        let tx = self.tx.clone();
-        let sh = self.shared.clone();
-        thread::spawn(move || {
-            stop_server();
-            thread::sleep(Duration::from_millis(3000));
-            let paths = sh.lock().unwrap().paths.clone();
-            match start_server(&paths) {
-                Ok(lp) => {
-                    {
-                        let mut g = sh.lock().unwrap();
-                        g.log_path = Some(lp.clone());
-                        g.log_pos = 0;
-                    }
-                    let _ = tx.send(Ev::LogReset(Some(lp.clone())));
-                    let _ = tx.send(Ev::LogAppend(vec![format!(
-                        "[GUI] 서버 시작 — 로그: {}",
-                        lp.display()
-                    )]));
-                }
-                Err(e) => {
-                    for ln in e.lines() {
-                        let _ = tx.send(Ev::LogAppend(vec![format!("[GUI] {ln}")]));
-                    }
-                }
-            }
-            sh.lock().unwrap().wake = true;
-            let _ = tx.send(Ev::Busy(false));
-        });
     }
 
     fn confirm_ok(&mut self) {
-        let kind = match self.modal {
-            Some(Modal::Confirm { kind }) => Some(kind),
-            _ => None,
+        let Some(Modal::Confirm { kind }) = self.modal.take() else {
+            return;
         };
-        self.modal = None;
-        match kind {
-            Some(ConfirmKind::Start) => self.do_start(),
-            Some(ConfirmKind::Stop) => self.begin_stop(),
-            Some(ConfirmKind::Restart) => self.begin_restart(),
-            _ => {}
+        if self.busy {
+            return;
         }
+        // v1.2 3단계: 실측량이 GPU를 채 쓰는 중이면 서버 시작/중지와 겹치게 두지 않는다.
+        if self.bench_run.is_some() {
+            self.modal = Some(Modal::Note {
+                text: "로컬 실측량이 진행 중이에요.\n\n측정은 엔진을 새로 띄워 GPU를 쓰기 때문에 서버 시작·중지와 겹치면 안 됩니다.\n측정을 먼저 끝(또는 취소)한 뒤 다시 시도하세요.".into(),
+            });
+            return;
+        }
+        let (host, port, paths) = {
+            let g = self.shared.lock().unwrap();
+            (
+                g.host.clone(),
+                g.port.parse::<u16>().unwrap_or(0),
+                g.paths.clone(),
+            )
+        };
+        let start = !matches!(kind, ConfirmKind::Stop);
+        let stop = !matches!(kind, ConfirmKind::Start);
+        if start {
+            if let Err(text) = self.save_cfg() {
+                self.modal = Some(Modal::Note { text });
+                return;
+            }
+            // 방금 저장한 설정 — 서버가 실제로 응답하면 '마지막 정상 설정'으로 확정된다.
+            if !stop {
+                self.pending_good = Some(self.cfg.clone());
+            }
+        }
+        let new_port = self.port.trim().parse::<u16>().unwrap_or(0);
+        self.set_busy(
+            true,
+            match kind {
+                ConfirmKind::Start => "시작 중…",
+                ConfirmKind::Stop => "중지 중…",
+                ConfirmKind::Restart => "재시작 중…",
+            },
+        );
+        let tx = self.tx.clone();
+        let shared = self.shared.clone();
+        thread::spawn(move || {
+            let result = (|| -> Result<(), String> {
+                if start && (!stop || new_port != port) && win::listener_pid(new_port).is_some() {
+                    return Err(format!("포트 {new_port}가 이미 사용 중입니다."));
+                }
+                if stop {
+                    stop_server(&paths, &host, port)?;
+                    let _ = tx.send(Ev::LogAppend(vec!["[GUI] 서버 중지 완료".into()]));
+                }
+                if start {
+                    let (lp, mut child) = start_server(&paths)?;
+                    let mut g = shared.lock().unwrap();
+                    g.log_path = Some(lp.clone());
+                    g.log_pos = 0;
+                    let _ = tx.send(Ev::LogReset(Some(lp)));
+                    drop(g);
+                    // 모델 준비 중 중복 시작을 막고, 일찍 종료된 경우 실제 실패를 알린다.
+                    for _ in 0..120 {
+                        if let Ok(Some(status)) = child.try_wait() {
+                            return Err(format!(
+                                "서버가 시작 중 종료되었습니다 ({status}). 로그를 확인하세요."
+                            ));
+                        }
+                        if win::listener_pid(new_port).is_some() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+                Ok(())
+            })();
+            let _ = tx.send(Ev::Finished(result));
+        });
     }
 
     fn scan_deps(&mut self) {
+        if self.scanning {
+            return;
+        }
+        self.scanning = true;
+        self.deps_msg = "검사 중…".into();
+        save_setting("requirements", self.req.trim());
         let paths = self.paths();
         let reqf = req_file_of(&self.req, &paths);
         let venv = paths.venv_py.clone();
@@ -694,18 +864,19 @@ impl Dash {
     }
 
     fn install_deps(&mut self) {
+        if self.scanning {
+            return;
+        }
+        self.scanning = true;
+        self.deps_msg = "설치 중…".into();
         let paths = self.paths();
         let reqf = req_file_of(&self.req, &paths);
         let tx = self.tx.clone();
         thread::spawn(move || {
             let msgs = install_deps(&reqf, &paths);
-            let empty = msgs.len() == 1 && msgs[0].starts_with("[GUI] 요구 목록 없음");
-            for m in msgs {
-                let _ = tx.send(Ev::LogAppend(vec![m]));
-            }
-            if !empty {
-                let _ = tx.send(Ev::Deps("설치 종료 — '재스캔'을 눌러 확인해주세요.".into(), vec![]));
-            }
+            let _ = tx.send(Ev::LogAppend(msgs));
+            let report = scan_deps(&reqf, &paths.venv_py);
+            let _ = tx.send(Ev::Deps(report.summary, report.lines));
         });
     }
 
@@ -728,42 +899,56 @@ impl Dash {
 
     fn open_edit(&mut self, i: usize, alias_mode: bool, window: &mut Window) {
         let Some(r) = self.rows.get(i) else { return };
-        let value = if alias_mode { r.alias.clone() } else { r.temp.clone() };
+        let value = if alias_mode {
+            r.alias.clone()
+        } else {
+            r.temp.clone()
+        };
         self.edit_buf = value;
         let caret = utf16len(&self.edit_buf);
         self.caret[SLOT_MODAL] = caret;
-        self.modal = Some(Modal::EditRow {
-            idx: i,
-            alias_mode,
-            value: self.edit_buf.clone(),
-        });
+        self.edit_error.clear();
+        self.focus = None;
+        self.marked[SLOT_MODAL].clear();
+        self.modal = Some(Modal::EditRow { idx: i, alias_mode });
         let h = self.slot_handles[SLOT_MODAL].clone();
         window.focus(&h);
     }
 
     fn commit_edit(&mut self) {
-        if let Some(Modal::CfgEdit { path, .. }) = self.modal.clone() {
-            let value = self.edit_buf.trim().to_string();
-            apply_cfg_edit(&mut self.cfg, &path, &value);
-            self.push_log(&format!(
-                "[GUI] {path} = {} — '설정 저장'을 누르면 파일에 반영돼요.",
-                if value.is_empty() { "(제거)" } else { &value }
-            ));
-            self.modal = None;
-            self.marked[SLOT_MODAL].clear();
-            return;
-        }
-        if let Some(Modal::EditRow { idx, alias_mode, .. }) = self.modal.clone() {
-            let value = self.edit_buf.clone();
-            if let Some(r) = self.rows.get_mut(idx) {
+        let value = self.edit_buf.trim().to_string();
+        match self.modal.clone() {
+            Some(Modal::CfgEdit { path, .. }) => {
+                if let Err(e) = validate_option(&path, &value) {
+                    self.edit_error = e;
+                    return;
+                }
+                apply_cfg_edit(&mut self.cfg, &path, &value);
+            }
+            Some(Modal::EditRow { idx, alias_mode }) => {
                 if alias_mode {
-                    if !value.trim().is_empty() {
-                        r.alias = value.trim().to_string();
+                    if value.is_empty() {
+                        self.edit_error = "별칭을 입력하세요.".into();
+                        return;
                     }
+                    self.rows[idx].alias = value.clone();
                 } else {
-                    r.temp = value.trim().to_string();
+                    if let Err(e) = temperature(&value) {
+                        self.edit_error = e;
+                        return;
+                    }
+                    self.rows[idx].temp = value.clone();
                 }
             }
+            Some(Modal::PresetSave) => {
+                if value.is_empty() {
+                    self.edit_error = "프리셋 이름을 입력하세요.".into();
+                    return;
+                }
+                self.save_personal_draft(&value);
+                return;
+            }
+            _ => return,
         }
         self.modal = None;
         self.marked[SLOT_MODAL].clear();
@@ -773,6 +958,9 @@ impl Dash {
         self.edit_buf = cfg_get_path(&self.cfg, path);
         let caret = utf16len(&self.edit_buf);
         self.caret[SLOT_MODAL] = caret;
+        self.edit_error.clear();
+        self.focus = None;
+        self.marked[SLOT_MODAL].clear();
         self.modal = Some(Modal::CfgEdit {
             path: path.to_string(),
             label: label.to_string(),
@@ -783,26 +971,432 @@ impl Dash {
 
     fn toggle_cfg_bool(&mut self, path: &str) {
         let on = cfg_get_path(&self.cfg, path) == "true";
-        let next = if on { "false" } else { "true" };
+        let next = if on {
+            "false"
+        } else if cfg_get_path(&self.cfg, path) == "false" {
+            ""
+        } else {
+            "true"
+        };
         apply_cfg_edit(&mut self.cfg, path, next);
+    }
+
+    // ---------------- v1.2 프리셋 ----------------
+    fn all_presets(&self) -> Vec<Preset> {
+        self.personal.iter().chain(self.catalog.iter()).cloned().collect()
+    }
+
+    fn find_preset(&self, code: &str) -> Option<Preset> {
+        self.personal
+            .iter()
+            .chain(self.catalog.iter())
+            .find(|p| p.code == code)
+            .cloned()
+    }
+
+    fn default_target(&self, p: &Preset) -> usize {
+        if !p.pack.is_empty() {
+            if let Some(i) = self
+                .rows
+                .iter()
+                .position(|r| base_name(&r.path).to_lowercase() == p.pack.to_lowercase())
+            {
+                return i;
+            }
+        }
+        self.rows.iter().position(|r| r.enabled).unwrap_or(0)
+    }
+
+    fn dedup_code(&self, code: String) -> String {
+        let exists = |c: &str| self.personal.iter().chain(self.catalog.iter()).any(|x| x.code == c);
+        if !exists(&code) {
+            return code;
+        }
+        for i in 2.. {
+            let c = format!("{code}-{i}");
+            if !exists(&c) {
+                return c;
+            }
+        }
+        unreachable!()
+    }
+
+    fn persist_personal(&mut self) {
+        let store = presets::PersonalStore {
+            presets: self.personal.clone(),
+            favorites: self.favorites.clone(),
+        };
+        if let Err(e) = presets::save_personal(&personal_dir(), &store) {
+            self.push_log(&format!("[GUI] {e}"));
+        }
+    }
+
+    fn toggle_fav(&mut self, code: &str) {
+        if let Some(i) = self.favorites.iter().position(|c| c == code) {
+            self.favorites.remove(i);
+        } else if self.find_preset(code).is_some() {
+            self.favorites.push(code.to_string());
+        }
+        self.persist_personal();
+    }
+
+    fn clone_preset(&mut self, code: &str) {
+        let Some(p) = self.find_preset(code) else { return };
+        let mut np = p.clone();
+        np.title = format!("{} (복사)", p.title);
+        np.kind = presets::KIND_PERSONAL.to_string();
+        np.personal = true;
+        np.code = self.dedup_code(format!("copy-{}", code));
+        self.personal.insert(0, np);
+        self.persist_personal();
+        self.push_log("[GUI] 프리셋을 개인 프리셋으로 복제했습니다.");
+    }
+
+    fn open_preset_apply(&mut self, code: String) {
+        if self.rows.is_empty() {
+            self.modal = Some(Modal::Note {
+                text: "모델 목록이 비어 있어요.\n\n'경로 및 패키지'에서 Basalt 경로와 models 폴더를 확인해주세요.".into(),
+            });
+            return;
+        }
+        let t = self
+            .find_preset(&code)
+            .map(|p| self.default_target(&p))
+            .unwrap_or(0);
+        self.p_target = t;
+        self.modal = Some(Modal::PresetApply { code, target: t });
+    }
+
+    fn apply_preset_now(&mut self, code: &str, target: usize) {
+        let Some(p) = self.find_preset(code) else { return };
+        let plan = {
+            let Some(row) = self.rows.get(target) else { return };
+            presets::plan_apply(&p, &self.cfg, &row.path, row.entry.as_ref(), row.enabled, &row.temp)
+        };
+        match presets::apply_plan(&plan, &mut self.cfg, &mut self.rows, target) {
+            Ok(()) => {
+                // 폼 필드와 엔진값을 맞춘다 (안 그러면 저장 시 입력창의 옛값이 덮어씀)
+                self.ctx = g_num(&self.cfg["engine"], "max-context", "");
+                self.vram = g_num(&self.cfg["engine"], "vram-reserve-mib", "");
+                self.modal = None;
+                self.push_log(&format!(
+                    "[GUI] 프리셋 '{}'를 편집 초안에 반영했습니다 — '설정 저장' 전까지는 파일에 쓰지 않습니다.",
+                    p.title
+                ));
+            }
+            Err(e) => self.modal = Some(Modal::Note { text: e }),
+        }
+    }
+
+    fn open_personal_save(&mut self, window: &mut Window) {
+        if self.rows.is_empty() {
+            self.modal = Some(Modal::Note { text: "저장할 모델 초안이 없어요. 모델을 먼저 선택하세요.".into() });
+            return;
+        }
+        self.edit_buf = String::new();
+        self.edit_error.clear();
+        self.caret[SLOT_MODAL] = 0;
+        self.marked[SLOT_MODAL].clear();
+        if self.p_target >= self.rows.len() {
+            self.p_target = self.default_target(&Preset {
+                pack: String::new(),
+                code: String::new(),
+                title: String::new(),
+                model: String::new(),
+                family: String::new(),
+                kind: String::new(),
+                note: String::new(),
+                guide: String::new(),
+                gpus: vec![],
+                ram: None,
+                mode: String::new(),
+                img: false,
+                parallel: 1,
+                kv: String::new(),
+                ctx: 0,
+                config: serde_json::json!({}),
+                personal: false,
+            });
+        }
+        self.modal = Some(Modal::PresetSave);
+        let h = self.slot_handles[SLOT_MODAL].clone();
+        window.focus(&h);
+    }
+
+    fn save_personal_draft(&mut self, name: &str) {
+        if self.rows.is_empty() {
+            self.modal = None;
+            return;
+        }
+        let t = self.p_target.min(self.rows.len() - 1);
+        let entry = self
+            .rows
+            .get(t)
+            .and_then(|r| r.entry.clone())
+            .unwrap_or_else(|| serde_json::json!({"gpu": "0"}));
+        let temp = self.rows.get(t).map(|r| r.temp.clone()).unwrap_or_default();
+        let mut p = presets::capture_personal(name, &self.cfg, &entry, &temp);
+        p.code = self.dedup_code(p.code);
+        self.personal.insert(0, p.clone());
+        self.persist_personal();
+        self.modal = None;
         self.push_log(&format!(
-            "[GUI] {path} = {next} — '설정 저장'을 누르면 파일에 반영돼요."
+            "[GUI] 개인 프리셋 '{}'을(를) 개인 프리셋 파일에만 저장했습니다 (서버 설정 파일은 그대로입니다).",
+            p.title
         ));
     }
 
+    fn export_personal(&mut self) {
+        if self.personal.is_empty() {
+            self.modal = Some(Modal::Note {
+                text: "내보낼 개인 프리셋이 없어요.\n\n프리셋 패널에서 '개인 저장'으로 초안을 저장한 뒤 내보내세요.".into(),
+            });
+            return;
+        }
+        let dir = personal_dir().join("preset-export");
+        let mut n = 0usize;
+        let mut err = String::new();
+        for p in self.personal.clone() {
+            match presets::export_preset(&dir, &p) {
+                Ok(_) => n += 1,
+                Err(e) => err = e,
+            }
+        }
+        if n == 0 {
+            self.modal = Some(Modal::Note { text: format!("내보내기 실패: {err}") });
+            return;
+        }
+        self.push_log(&format!("[GUI] 개인 프리셋 {n}개를 내보냈습니다: {}", dir.display()));
+        open_in_explorer(&dir);
+    }
+
+    fn import_personal(&mut self, folder: &str) {
+        let (ok, bad) = presets::import_dir(Path::new(folder));
+        let mut n = 0usize;
+        for mut p in ok {
+            p.code = self.dedup_code(p.code);
+            self.personal.insert(0, p);
+            n += 1;
+        }
+        if n > 0 {
+            self.persist_personal();
+        }
+        self.push_log(&format!("[GUI] 프리셋 가져오기: {n}개 추가 · {b}개 건너뜀", b = bad.len()));
+        for b in bad.iter().take(5) {
+            self.push_log(&format!("[GUI] 가져오기 건너뜀: {b}"));
+        }
+    }
+
+    // ---------------- v1.2 백업 복원 ----------------
+    fn open_restore(&mut self) {
+        if self.busy {
+            return;
+        }
+        let b = list_backups(&self.paths());
+        if b.is_empty() {
+            self.modal = Some(Modal::Note {
+                text: "백업이 없어요.\n\n이 GUI에서 설정을 저장할 때 이전 설정이 자동으로 백업으로 남습니다.".into(),
+            });
+            return;
+        }
+        self.backups = b;
+        self.modal = Some(Modal::Restore { sel: 0 });
+    }
+
+    fn restore_now(&mut self, sel: usize) {
+        let Some(bpath) = self.backups.get(sel).cloned() else { return };
+        let name = bpath.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let paths = self.paths();
+        match restore_backup(&paths, &self.original, &bpath) {
+            Ok(()) => {
+                let (cfg, note) = load_config(&paths);
+                self.original = cfg.clone();
+                self.cfg = cfg;
+                self.rows = build_rows(&paths, &self.cfg);
+                self.host = g_host(&self.cfg["server"]);
+                self.port = g_num(&self.cfg["server"], "port", "8080");
+                self.ctx = g_num(&self.cfg["engine"], "max-context", "");
+                self.vram = g_num(&self.cfg["engine"], "vram-reserve-mib", "");
+                if let Some(n) = note {
+                    self.push_log(&format!("[GUI] {n}"));
+                }
+                self.modal = None;
+                self.push_log(&format!("[GUI] 백업 복원 완료: {name}  (복원 전 설정도 백업으로 남겼습니다 · 재시작 시 적용)"));
+            }
+            Err(e) => self.modal = Some(Modal::Note { text: e }),
+        }
+    }
+
+    // ---------------- v1.2 3단계: 로컬 실측량 · 자동 최적화 · 복구 ----------------
+
+    fn bench_hist_path() -> std::path::PathBuf {
+        basalt::personal_dir().join("bench-history.json")
+    }
+
+    /// 측정 실행. 엔진을 새로 띄워 GPU를 쓰므로 서버 응답 중/백그라운드 작업 중에는
+    /// 절대 시작하지 않는다 (운영 서버와 겹치는 일이 없게 — 사용자가 먼저 서버를 중지해야 함).
+    /// 자식 프로세스는 '지금 이 클릭'이 만든 것 하나만 겨냥한다(PID 기록 후 트리 킬).
+    fn run_bench(&mut self) {
+        if self.bench_run.is_some() {
+            self.bench_out = "이미 실측량이 진행 중이에요.".into();
+            return;
+        }
+        if self.busy {
+            self.bench_out = "다른 GUI 작업(서버 시작/중지)이 진행 중이에요 — 끝난 뒤 실행하세요.".into();
+            return;
+        }
+        let tool = if self.bench_tool == 1 {
+            bench::TOOL_PROBE
+        } else {
+            bench::TOOL_BENCH
+        };
+        let model_rel = match self.rows.get(self.bench_model) {
+            Some(r) => r.path.clone(),
+            None => {
+                self.bench_out = "모델 목록이 비어 있어요 — 먼저 모델 팩을 추가하세요.".into();
+                return;
+            }
+        };
+        let paths = self.paths();
+        let job = match bench::validate_job(
+            &paths,
+            &basalt::personal_dir(),
+            tool,
+            &model_rel,
+            &self.bench_gpu,
+            &self.bench_gpu_mode,
+            &self.bench_flags,
+            &self.bench_timeout,
+        ) {
+            Ok(j) => j,
+            Err(e) => {
+                self.bench_out = format!("실측량을 시작할 수 없어요\n\n{e}");
+                return;
+            }
+        };
+        if let Err(e) = bench::guard_server_busy(self.up, false) {
+            self.bench_out = e;
+            return;
+        }
+        self.bench_lines = 0;
+        self.bench_pid = 0;
+        self.bench_out = format!(
+            "{} 준비 · 대상: {}\n명령: {}\n(모델 로딩에 몇 분 걸릴 수 있어요 — 로그에 진행이 표시됩니다)\n\n",
+            if tool == bench::TOOL_PROBE { "basalt-probe" } else { "basalt-bench" },
+            job.model_name,
+            job.args_display.join(" ")
+        );
+        let tx = self.btx.clone();
+        self.bench_run = Some(bench::start(&job, tx));
+        self.push_log(&format!("[GUI] 로컬 실측량 시작: {} · {}", tool, job.model_name));
+    }
+
+    fn cancel_bench(&mut self) {
+        if let Some(f) = &self.bench_run {
+            f.store(true, Ordering::Relaxed);
+            self.bench_out
+                .push_str("[GUI] 취소 요청 — 방금 시작한 실측량 프로세스만 종료합니다…\n");
+        }
+    }
+
+    /// probe 제안을 편집 초안 self.cfg에만 반영한다. 파일 저장은 하지 않는다 —
+    /// '설정 저장'을 눌러야 디스크에 간다. 최악의 경우 '마지막 정상 설정 복원'으로 되돌린다.
+    fn apply_optimize(&mut self) {
+        let sugg = match &self.modal {
+            Some(Modal::Optimize { sugg }) => sugg.clone(),
+            _ => return,
+        };
+        self.modal = None;
+        let n = bench::apply_suggestions(&mut self.cfg, &sugg);
+        if n == 0 {
+            self.push_log("[GUI] 반영할 제안이 없어요 (또는 현재 값과 같아요).");
+        } else {
+            self.push_log(&format!(
+                "[GUI] 최적화 제안 {n}건을 편집 초안에 반영했습니다 (저장 전) · '설정 저장' 후 서버 재시작부터 적용 · 잘못되면 '마지막 정상 설정 복원'을 쓰세요"
+            ));
+        }
+    }
+
+    /// '마지막 정상 설정' 복귀. 정상 경로는 save_config(외부 변경 감지 + 자동 백업)를 타고,
+    /// 디스크 파일이 파손돼 save_config가 원천 거절되는 상황에서는 recover_corrupted로
+    /// 긴급 복귀한다(파손 파일은 .broken-...로 보존, 삭제 없음).
+    fn restore_last_good(&mut self) {
+        let Some(lg) = self.last_good.clone() else {
+            self.modal = None;
+            return;
+        };
+        self.modal = None;
+        let paths = self.paths();
+        let res = if basalt::is_corrupted(&paths) {
+            basalt::recover_corrupted(&paths, &lg.value).map(Some)
+        } else {
+            save_config(&paths, &self.original, &lg.value).map(|_| None)
+        };
+        match res {
+            Ok(kept) => {
+                self.original = lg.value.clone();
+                self.cfg = lg.value.clone();
+                self.rows = build_rows(&paths, &self.cfg);
+                self.host = g_host(&self.cfg["server"]);
+                self.port = g_num(&self.cfg["server"], "port", "8080");
+                self.ctx = g_num(&self.cfg["engine"], "max-context", "");
+                self.vram = g_num(&self.cfg["engine"], "vram-reserve-mib", "");
+                let msg = match kept {
+                    Some(k) if !k.is_empty() => format!(
+                        "파손된 설정을 {k}로 보존(삭제 없음)하고 마지막 정상 설정으로 되돌렸습니다. 서버 재시작부터 적용됩니다."
+                    ),
+                    _ => "마지막 정상 설정으로 되돌렸습니다 (현재 설정은 백업으로 남겼습니다). 서버 재시작부터 적용됩니다.".to_string(),
+                };
+                self.push_log(&format!("[GUI] {msg}"));
+                self.modal = Some(Modal::Note { text: msg });
+            }
+            Err(e) => {
+                self.modal = Some(Modal::Note {
+                    text: format!("복원 실패\n\n{e}"),
+                });
+            }
+        }
+    }
+
+    fn open_bench_logs(&mut self) {
+        let dir = basalt::personal_dir().join("bench-logs");
+        let _ = std::fs::create_dir_all(&dir);
+        open_in_explorer(&dir);
+    }
+
+    /// 최근 성공한 probe 이력에서 제안 목록을 꺼낸다 (최신 probe 성공 1건).
+    fn open_optimize_modal(&mut self) {
+        let e = self
+            .bench_hist
+            .iter()
+            .rev()
+            .find(|e| e.ok() && e.tool == bench::TOOL_PROBE && !e.suggestions.is_empty());
+        match e {
+            Some(e) => {
+                let sugg = e.suggestions.clone();
+                self.modal = Some(Modal::Optimize { sugg });
+            }
+            None => {
+                self.bench_out = "아직 저장된 probe 제안이 없어요.\n\n제안을 내려면: 도구를 basalt-probe로 바꾸고 측정하세요 (probe는 실행 옵션 제안만 출력하며 아무것도 저장하지 않아요).".into();
+            }
+        }
+    }
+
     /// Windows 기본 폴더 선택 대화상자(PowerShell) — 결과 채널은 tick()에서 줍는다.
-    fn start_hermes_pick(&mut self) {
+    fn pick_folder(&mut self, desc: &str, import: bool) {
         if self.pick_pending {
             return;
         }
         let (ptx, prx) = std::sync::mpsc::channel();
         self.pick_rx = Some(prx);
         self.pick_pending = true;
+        self.pick_import = import;
+        let desc = desc.replace('\'', "''");
         thread::spawn(move || {
             use std::os::windows::process::CommandExt as _;
-            let ps = "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description='Hermes 설정 폴더 선택'; if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){[Console]::Out.Write($d.SelectedPath)}";
+            let ps = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description='{desc}'; if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){{[Console]::Out.Write($d.SelectedPath)}}");
             let out = std::process::Command::new("powershell.exe")
-                .args(["-NoProfile", "-STA", "-Command", ps])
+                .args(["-NoProfile", "-STA", "-Command", &ps])
                 .creation_flags(0x08000000)
                 .output();
             let s = match out {
@@ -813,18 +1407,19 @@ impl Dash {
         });
     }
 
-    fn cycle_vision(&mut self) {
-        self.vision = match self.vision.as_str() {
-            "dynamic" => "static",
-            "static" => "off",
-            _ => "dynamic",
-        }
-        .to_string();
+    fn start_hermes_pick(&mut self) {
+        self.pick_folder("Hermes 설정 폴더 선택", false);
     }
 
     fn slot_of_focus(&self) -> Option<usize> {
-        if matches!(self.modal, Some(Modal::EditRow { .. }) | Some(Modal::CfgEdit { .. })) {
+        if matches!(
+            self.modal,
+            Some(Modal::EditRow { .. }) | Some(Modal::CfgEdit { .. }) | Some(Modal::PresetSave)
+        ) {
             return Some(SLOT_MODAL);
+        }
+        if self.modal.is_some() {
+            return None;
         }
         match self.focus {
             Some(Field::Base) => Some(0),
@@ -834,6 +1429,14 @@ impl Dash {
             Some(Field::Vram) => Some(4),
             Some(Field::Req) => Some(5),
             Some(Field::Hermes) => Some(7),
+            Some(Field::Preset) => Some(8),
+            Some(Field::ManualGpu) => Some(9),
+            Some(Field::ManualRam) => Some(10),
+            Some(Field::ManualDriver) => Some(11),
+            Some(Field::BenchFlags) => Some(12),
+            Some(Field::BenchGpu) => Some(13),
+            Some(Field::BenchGpuMode) => Some(14),
+            Some(Field::BenchTimeout) => Some(15),
             None => None,
         }
     }
@@ -847,8 +1450,17 @@ impl Dash {
             4 => Some(Field::Vram),
             5 => Some(Field::Req),
             7 => Some(Field::Hermes),
+            8 => Some(Field::Preset),
+            9 => Some(Field::ManualGpu),
+            10 => Some(Field::ManualRam),
+            11 => Some(Field::ManualDriver),
+            12 => Some(Field::BenchFlags),
+            13 => Some(Field::BenchGpu),
+            14 => Some(Field::BenchGpuMode),
+            15 => Some(Field::BenchTimeout),
             _ => self.focus,
         };
+        self.caret[slot] = utf16len(self.slot_text(slot));
         if let Some(h) = self.slot_handles.get(slot) {
             let h = h.clone();
             window.focus(&h);
@@ -860,7 +1472,9 @@ impl Dash {
     fn handle_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut App) {
         if ks.modifiers.control || ks.modifiers.platform {
             if ks.key == "v" {
-                let Some(slot) = self.slot_of_focus() else { return };
+                let Some(slot) = self.slot_of_focus() else {
+                    return;
+                };
                 if let Some(t) = cx
                     .read_from_clipboard()
                     .and_then(|i| i.text().map(|t| t.to_string()))
@@ -892,38 +1506,60 @@ impl Dash {
             }
             return;
         }
-        // 그 외 키는 입력 필드가 포커스된 경우 handle_input(WM_CHAR)에 양도
-        if self.slot_of_focus().is_some() {
-            // v1.2: Enter — 모달 열려 있으면 어느 슬롯에서든 확정(기존엔 포커스
-            // 브랜치가 삼켜서 저장 버튼 클릭만 됐었음), 아니면 Base=적용.
-            if matches!(ks.key.as_str(), "enter" | "return") {
-                match self.modal.clone() {
-                    Some(Modal::EditRow { .. }) | Some(Modal::CfgEdit { .. }) => {
-                        self.commit_edit();
-                    }
-                    Some(Modal::Confirm { .. }) => self.confirm_ok(),
-                    Some(Modal::Note { .. }) => self.modal = None,
-                    None => {
-                        if self.slot_of_focus() == Some(0) {
-                            self.do_apply_path();
-                        }
-                    }
+        if matches!(ks.key.as_str(), "enter" | "return") {
+            match &self.modal {
+                Some(Modal::EditRow { .. } | Modal::CfgEdit { .. } | Modal::PresetSave) => {
+                    self.commit_edit()
                 }
-                return;
+                Some(Modal::Confirm { .. }) => self.confirm_ok(),
+                Some(Modal::Note { .. }) => self.modal = None,
+                Some(Modal::PresetDetail { .. }) => self.modal = None,
+                Some(Modal::PresetApply { code, target }) => {
+                    let (c, t) = (code.clone(), *target);
+                    self.apply_preset_now(&c, t);
+                }
+                Some(Modal::Restore { sel }) => {
+                    let s = *sel;
+                    self.restore_now(s);
+                }
+                // v1.2 3단계: 제안 초안 반영 / 마지막 정상 설정 복원 (모두 확인 모달 경유)
+                Some(Modal::Optimize { .. }) => self.apply_optimize(),
+                Some(Modal::LastGoodRestore) => self.restore_last_good(),
+                None => match self.focus {
+                    Some(Field::Base) => self.do_apply_path(),
+                    Some(Field::Hermes) => {
+                        self.apply_hermes();
+                    }
+                    Some(Field::Req) => self.scan_deps(),
+                    _ => {}
+                },
             }
-            // Tab으로 필드 순환 (WM_CHAR로 오지 않을 수 있어 여기서 처리)
-            if ks.key == "tab" {
-                if self.modal.is_some() {
-                    return;
+            return;
+        }
+        if self.slot_of_focus().is_some() {
+            if ks.key == "tab" && self.modal.is_none() {
+                let mut order: Vec<usize> = if self.tools_open {
+                    vec![1, 2, 3, 4, 0, 7, 5]
+                } else {
+                    vec![1, 2, 3, 4]
+                };
+                if self.preset_open {
+                    order.push(8);
                 }
-                let cur = self.slot_of_focus().unwrap_or(0);
-                let order = [0usize, 1, 2, 3, 4, 5, 7];
-                let nxt = order
-                    .iter()
-                    .position(|&s| s == cur)
-                    .map(|p| order[(p + 1) % order.len()])
-                    .unwrap_or(0);
-                self.focus_slot(nxt, window);
+                if self.hw_open && self.hw_manual {
+                    order.extend([9, 10, 11]);
+                }
+                if self.bench_open {
+                    order.extend([12, 13, 14, 15]);
+                }
+                let cur = self.slot_of_focus().unwrap();
+                let pos = order.iter().position(|&s| s == cur).unwrap_or(0);
+                let step = if ks.modifiers.shift {
+                    order.len() - 1
+                } else {
+                    1
+                };
+                self.focus_slot(order[(pos + step) % order.len()], window);
                 return;
             }
             // v1.1 수정: 백스페이스/딜리트/화살표는 WM_CHAR로 오지 않아
@@ -952,8 +1588,22 @@ impl Dash {
                         splice_utf16(&mut s, caret..caret + 1, "", &mut caret);
                         *self.slot_text_mut(slot) = s;
                     }
-                    "left" => caret = caret.saturating_sub(1),
-                    "right" => caret = (caret + 1).min(len),
+                    "left" | "right" => {
+                        let units: Vec<_> = self.slot_text(slot).encode_utf16().collect();
+                        let left = ks.key == "left";
+                        caret = if left {
+                            caret.saturating_sub(1)
+                        } else {
+                            (caret + 1).min(len)
+                        };
+                        if caret < len && (0xdc00..=0xdfff).contains(&units[caret]) {
+                            if left {
+                                caret = caret.saturating_sub(1);
+                            } else {
+                                caret += 1;
+                            }
+                        }
+                    }
                     "home" => caret = 0,
                     "end" => caret = len,
                     _ => {}
@@ -961,38 +1611,12 @@ impl Dash {
                 self.caret[slot] = caret;
                 return;
             }
-            // Base 경로 필드에서 Enter → 적용
-            if matches!(ks.key.as_str(), "enter" | "return")
-                && self.slot_of_focus() == Some(0)
-                && self.modal.is_none()
-            {
-                self.do_apply_path();
-            }
-            return;
-        }
-        // 포커스된 입력이 없을 때만: 모달 Confirm 단축키
-        match self.modal.clone() {
-            Some(Modal::Confirm { .. }) => {
-                if matches!(ks.key.as_str(), "enter" | "return") {
-                    self.confirm_ok();
-                }
-            }
-            Some(Modal::EditRow { .. }) | Some(Modal::CfgEdit { .. }) => {
-                if matches!(ks.key.as_str(), "enter" | "return") {
-                    self.commit_edit();
-                }
-            }
-            Some(Modal::Note { .. }) => {
-                if matches!(ks.key.as_str(), "enter" | "return") {
-                    self.modal = None;
-                }
-            }
-            None => {}
         }
     }
 
     // ---------------- 틱 ----------------
-    fn tick(&mut self) {
+    fn tick(&mut self) -> bool {
+        let mut changed = self.focus.is_some() || self.modal.is_some() || self.pick_pending;
         self.tick_n = self.tick_n.wrapping_add(1);
         self.blink = self.tick_n % 5 < 3;
         // '폴더…' 대화상자 결과 수신 (대화로가 닫히면 채널이 닫힌다)
@@ -1000,12 +1624,19 @@ impl Dash {
             let done = match self.pick_rx.as_ref().map(|rx| rx.try_recv()) {
                 None => true,
                 Some(Ok(s)) => {
-                    if !s.is_empty() {
-                        self.hermes_path = s.clone();
-                        save_setting("hermes", &s);
-                        self.push_log(&format!("[GUI] Hermes 경로 지정: {s}"));
+                    let import = self.pick_import;
+                    self.pick_import = false;
+                    if s.is_empty() {
+                        self.push_log(if import {
+                            "[GUI] 가져올 폴더 선택 취소됨"
+                        } else {
+                            "[GUI] Hermes 폴더 선택 취소됨"
+                        });
+                    } else if import {
+                        self.import_personal(&s);
                     } else {
-                        self.push_log("[GUI] Hermes 폴더 선택 취소됨");
+                        self.hermes_path = s.clone();
+                        self.apply_hermes();
                     }
                     true
                 }
@@ -1017,10 +1648,109 @@ impl Dash {
                 self.pick_rx = None;
             }
         }
-        while let Ok(ev) = self.rx.try_recv() {
+        // v1.2 3단계: 실측량 워커 이벤트 (로그 스트림 / 시작 / 종료) — 모든 분기에서 소진
+        while let Ok(ev) = self.brx.try_recv() {
+            changed = true;
             match ev {
-                Ev::Status(Some(d)) => {
+                bench::Event::Started { pid } => {
+                    self.bench_pid = pid;
+                    self.bench_out.push_str(&format!("[프로세스 시작 · PID {pid}]\n"));
+                }
+                bench::Event::Lines(ls) => {
+                    for l in ls {
+                        self.bench_lines += 1;
+                        self.bench_out.push_str(&l);
+                        self.bench_out.push('\n');
+                    }
+                    // 출력 창 상한: 오래된 줄은 버리되 총 줄수는 유지한다.
+                    let over = self.bench_out.chars().count() as i64 - 20_000;
+                    if over > 0 {
+                        let cut = self
+                            .bench_out
+                            .char_indices()
+                            .nth(over as usize)
+                            .map(|(i, _)| i + 1)
+                            .unwrap_or(0);
+                        self.bench_out.drain(..cut);
+                        self.bench_out.insert_str(0, "…(오래된 줄 숨김)…\n");
+                    }
+                }
+                bench::Event::Done(r) => {
+                    self.bench_run = None;
+                    self.bench_pid = 0;
+                    let entry = bench::Entry::from_result(&r);
+                    let dtps = r
+                        .parsed
+                        .metrics
+                        .iter()
+                        .find(|(k, _)| k == "decode_tps")
+                        .map(|(_, v)| format!(" · decode {:.1} t/s", v));
+                    let line = match r.outcome {
+                        bench::Outcome::Ok => {
+                            // 해석된 수치가 하나 없으면 수치를 만들지 않고 원시 로그만 가리킨다.
+                            let unparsed = if r.parsed.raw_only() {
+                                " · 수치 해석 실패 — 원시 로그를 확인하세요"
+                            } else {
+                                ""
+                            };
+                            format!(
+                                "성공 · {:.0}초{}{}",
+                                r.secs,
+                                dtps.unwrap_or_default(),
+                                unparsed
+                            )
+                        }
+                        o => o.label().to_string(),
+                    };
+                    self.bench_out.push_str(&format!("\n=== {line} ===\n"));
+                    match bench::add_history(&Self::bench_hist_path(), entry) {
+                        Ok(h) => self.bench_hist = h,
+                        Err(e) => self.push_log(&format!("[GUI] 실측 이력 저장 실패: {e}")),
+                    }
+                    self.push_log(&format!("[GUI] 로컬 실측량 종료: {line}"));
+                }
+            }
+        }
+        while let Ok(ev) = self.rx.try_recv() {
+            changed = true;
+            match ev {
+                Ev::Status(host, port, _)
+                    if {
+                        let g = self.shared.lock().unwrap();
+                        self.busy || g.host != host || g.port != port
+                    } =>
+                {
+                    continue
+                }
+                Ev::Status(_, _, Some(d)) => {
+                    self.status_label = if d["loading"] == true {
+                        "모델 로딩 중"
+                    } else if d["loaded"] == false {
+                        "서버 실행 중 · 모델 대기"
+                    } else {
+                        "실행 중"
+                    }
+                    .into();
+                    self.dc_n = 0;
+                    self.pf_n = 0;
+                    self.dc = 0.;
+                    self.pf = 0.;
                     self.up = true;
+                    // v1.2 3단계: 방금 저장·기동한 설정이 실제로 응답했으면 복귀 지점으로 확정.
+                    // (기록 없이 서버가 떠 있는 채로 열린 경우: 지금 디스크 설정을 시작점으로 삼는다.)
+                    if let Some(pg) = self.pending_good.take() {
+                        self.last_good = Some(bench::LastGood {
+                            value: pg,
+                            at: win::now_unix(),
+                            why: "방금 저장한 설정으로 서버가 응답함".into(),
+                        });
+                    } else if self.last_good.is_none() {
+                        self.last_good = Some(bench::LastGood {
+                            value: self.original.clone(),
+                            at: win::now_unix(),
+                            why: "시작 시 불러온 설정 (서버가 이미 응답 중)".into(),
+                        });
+                    }
                     self.model_name = d
                         .get("model")
                         .and_then(Value::as_str)
@@ -1067,32 +1797,49 @@ impl Dash {
                     }
                     self.was_up = Some(true);
                 }
-                Ev::Status(None) => {
+                Ev::Status(_, _, None) => {
+                    self.status_label =
+                        if win::listener_pid(self.shared.lock().unwrap().port.parse().unwrap_or(0))
+                            .is_some()
+                        {
+                            "응답 없음"
+                        } else {
+                            "중지됨"
+                        }
+                        .into();
+                    self.engine.clear();
+                    self.model_name.clear();
+                    self.best_dc = 0.;
+                    self.best_pf = 0.;
+                    self.dc_n = 0;
+                    self.pf_n = 0;
+                    if self.up {
+                        self.use_saved_endpoint();
+                    }
                     self.up = false;
                     self.uptime = None;
                     if self.was_up == Some(true) {
-                        self.push_log("[GUI] 서버 응답 없음 (중지됨)");
+                        self.push_log("[GUI] 서버 응답 없음");
                     }
                     self.was_up = Some(false);
                 }
                 Ev::Res(cpu, ram, gpu) => {
                     self.cpu = cpu;
-                    if ram.is_some() {
-                        self.ram = ram;
-                    }
-                    if gpu.is_some() {
-                        self.gpu = gpu;
-                    }
+                    self.ram = ram;
+                    self.gpu = gpu;
                 }
                 Ev::LogReset(p) => {
                     self.logs.clear();
                     self.tail_skip = 0;
                     if let Some(p) = &p {
                         self.logs
-                            .push_back(format!("[GUI] 로그 팔로잉: {}", p.display()));
+                            .push_back(format!("[GUI] 서버 로그: {}", p.display()));
                     }
                 }
                 Ev::LogAppend(lines) => {
+                    if self.tail_skip > 0 {
+                        self.tail_skip += lines.len();
+                    }
                     for l in lines {
                         self.logs.push_back(l);
                     }
@@ -1100,26 +1847,54 @@ impl Dash {
                         self.logs.pop_front();
                     }
                     if self.tail_skip > 0 {
-                        let max_skip = self.logs.len().saturating_sub(30);
+                        let max_skip = self.logs.len().saturating_sub(LOG_ROWS);
                         self.tail_skip = self.tail_skip.min(max_skip);
                     }
                 }
-                Ev::Busy(b) => {
-                    self.set_busy(b, if b { "" } else { "" });
-                    if !b {
-                        self.status_label =
-                            if self.up { "실행 중" } else { "중지됨" }.into();
+                Ev::Finished(result) => {
+                    self.set_busy(false, "확인 중…");
+                    match result {
+                        Ok(()) => {
+                            self.up = false;
+                            self.use_saved_endpoint();
+                        }
+                        Err(text) => {
+                            self.push_log(&text);
+                            self.modal = Some(Modal::Note { text });
+                        }
                     }
                 }
                 Ev::Deps(msg, lines) => {
+                    self.scanning = false;
                     self.deps_msg = msg;
                     self.deps_lines = lines;
                 }
+                Ev::Hw(d) => {
+                    self.hw = Some(d);
+                }
             }
         }
-        if !self.busy {
-            self.status_label = if self.up { "실행 중" } else { "중지됨" }.into();
+        changed
+    }
+}
+
+fn validate_option(path: &str, text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let n = text
+        .parse::<u32>()
+        .ok()
+        .filter(|_| text.bytes().all(|b| b.is_ascii_digit()));
+    match path {
+        "engine.vision" if matches!(text, "off" | "dynamic" | "cpu") || n.is_some() => Ok(()),
+        "engine.vision" => Err("off, dynamic, cpu 또는 GPU 번호를 입력하세요.".into()),
+        "engine.max-running" if !matches!(n, Some(1..=64)) => {
+            Err("동시 실행 수는 1~64 사이의 정수입니다.".into())
         }
+        "engine.expert-cache" if text == "auto" => Ok(()),
+        _ if n.is_some() => Ok(()),
+        _ => Err("0 이상의 정수를 입력하세요.".into()),
     }
 }
 
@@ -1145,7 +1920,11 @@ fn multiline(text: &str, size: f32, color: u32, bold: bool) -> AnyElement {
         .flex_shrink_0()
         .gap_px()
         .text_size(px(size))
-        .font_weight(if bold { FontWeight(700.0) } else { FontWeight(400.0) })
+        .font_weight(if bold {
+            FontWeight(700.0)
+        } else {
+            FontWeight(400.0)
+        })
         .text_color(col(color, 1.0))
         .min_w_0()
         .children(text.split('\n').map(|l| {
@@ -1155,7 +1934,11 @@ fn multiline(text: &str, size: f32, color: u32, bold: bool) -> AnyElement {
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .text_size(px(size))
-                .child(if l.is_empty() { " ".to_string() } else { l.to_string() })
+                .child(if l.is_empty() {
+                    " ".to_string()
+                } else {
+                    l.to_string()
+                })
                 .into_any_element()
         }))
         .into_any_element()
@@ -1178,9 +1961,9 @@ fn card_body(title: String, width: Pixels, children: Vec<AnyElement>) -> AnyElem
         .py_3()
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(13.0))
                 .font_weight(FontWeight(700.0))
-                .text_color(col(TEXT_SUB, 1.0))
+                .text_color(col(TEXT, 1.0))
                 .child(title),
         )
         .children(children)
@@ -1189,7 +1972,7 @@ fn card_body(title: String, width: Pixels, children: Vec<AnyElement>) -> AnyElem
 
 fn lb(t: &str) -> AnyElement {
     div()
-        .text_size(px(10.5))
+        .text_size(px(12.0))
         .text_color(col(TEXT_SUB, 1.0))
         .child(t.to_string())
         .into_any_element()
@@ -1204,7 +1987,9 @@ fn btn(
     on: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
-        .id(ElementId::from(SharedString::from(format!("{id}::{label}::{enabled}"))))
+        .id(ElementId::from(SharedString::from(format!(
+            "{id}::{label}::{enabled}"
+        ))))
         .w(px(width))
         .flex_shrink_0()
         .h(px(36.0))
@@ -1216,7 +2001,12 @@ fn btn(
         .border_color(col(color, if enabled { 0.65 } else { 0.25 }))
         .rounded(px(10.0))
         .when(enabled, |d| d.cursor_pointer())
-        .on_click(move |e, w, c| on(e, w, c))
+        .on_click(move |e, w, c| {
+            if enabled {
+                on(e, w, c);
+                w.refresh();
+            }
+        })
         .child(
             div()
                 .text_size(px(13.0))
@@ -1227,9 +2017,50 @@ fn btn(
         .into_any_element()
 }
 
+// ---------------- v1.2: 프리셋 목록용 소형 버튼(행마다 고유 id) ----------------
+fn fit_w(label: &str) -> f32 {
+    let mut w = 28.0f32;
+    for c in label.chars() {
+        w += if (c as u32) > 0x2e80 { 13.5 } else { 7.5 };
+    }
+    w
+}
+
+fn pbtn(
+    id: String,
+    label: String,
+    color: u32,
+    active: bool,
+    on: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(ElementId::from(SharedString::from(id)))
+        .w(px(fit_w(&label)))
+        .flex_shrink_0()
+        .h(px(26.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(col(color, if active { 0.22 } else { 0.08 }))
+        .border_1()
+        .border_color(col(color, if active { 0.8 } else { 0.3 }))
+        .rounded(px(8.0))
+        .cursor_pointer()
+        .on_click(on)
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight(600.0))
+                .text_color(col(color, if active { 1.0 } else { 0.75 }))
+                .child(label),
+        )
+        .into_any_element()
+}
+
 // ---------------- 실제 텍스트 입력 (v1.1) ----------------
 // 슬롯: 0=base 1=host 2=port 3=ctx 4=vram 5=req 6=모달(온도/별칭)
 const SLOT_MODAL: usize = 6;
+const LOG_ROWS: usize = 8;
 
 fn utf16len(s: &str) -> usize {
     s.encode_utf16().count()
@@ -1237,8 +2068,17 @@ fn utf16len(s: &str) -> usize {
 
 fn splice_utf16(s: &mut String, r: std::ops::Range<usize>, ins: &str, caret: &mut usize) {
     let units: Vec<u16> = s.encode_utf16().collect();
-    let a = r.start.min(units.len());
-    let b = r.end.min(units.len()).max(a);
+    let mut a = r.start.min(units.len());
+    let mut b = r.end.min(units.len()).max(a);
+    if a > 0 && a < units.len() && (0xdc00..=0xdfff).contains(&units[a]) {
+        a -= 1;
+    }
+    if b < units.len() && (0xdc00..=0xdfff).contains(&units[b]) {
+        b += 1;
+    }
+    if r.is_empty() {
+        b = a;
+    }
     let mut out = String::new();
     out.push_str(&String::from_utf16_lossy(&units[..a]));
     out.push_str(ins);
@@ -1266,6 +2106,9 @@ fn cfg_get_path(cfg: &Value, path: &str) -> String {
 /// 빈 문자열이면 키 제거. 중간 객체가 없으면 생성.
 fn apply_cfg_edit(cfg: &mut Value, path: &str, value: &str) {
     let keys: Vec<&str> = path.split('.').collect();
+    if value.is_empty() && cfg_get_path(cfg, path).is_empty() {
+        return;
+    }
     let mut cur = cfg;
     for k in &keys[..keys.len() - 1] {
         if !cur.get(*k).map(|v| v.is_object()).unwrap_or(false) {
@@ -1283,7 +2126,9 @@ fn apply_cfg_edit(cfg: &mut Value, path: &str, value: &str) {
         }
         return;
     }
-    let v = if value == "true" {
+    let v = if path == "engine.vision" {
+        serde_json::json!(value)
+    } else if value == "true" {
         serde_json::json!(true)
     } else if value == "false" {
         serde_json::json!(false)
@@ -1360,10 +2205,14 @@ impl InputHandler for FieldHandler {
         let is_commit_enter = matches!(text, "\r" | "\n");
         let is_tab = text == "\t";
         let is_delete_signal = text.is_empty();
-        if !is_commit_enter && !is_tab && !is_delete_signal && text.chars().all(|c| c.is_control()) {
+        if !is_commit_enter && !is_tab && !is_delete_signal && text.chars().all(|c| c.is_control())
+        {
             return;
         }
         dash.update(cx, |d, _cx| {
+            if d.slot_of_focus() != Some(slot) {
+                return;
+            }
             let text_len = utf16len(d.slot_text(slot));
             let target = match replacement_range {
                 Some(r) => r,
@@ -1517,7 +2366,6 @@ fn field_box(
     id: &'static str,
     value: String,
     focused: bool,
-    blink: bool,
     width: f32,
     slot: usize,
     fh: FocusHandle,
@@ -1528,6 +2376,8 @@ fn field_box(
         .id(ElementId::from(id))
         .track_focus(&fh)
         .w(px(width))
+        .overflow_hidden()
+        .whitespace_nowrap()
         .h(px(30.0))
         .flex()
         .items_center()
@@ -1537,18 +2387,15 @@ fn field_box(
         .border_color(col(if focused { ACCENT } else { BORDER }, 1.0))
         .rounded(px(8.0))
         .cursor_text()
-        .on_click(move |e, w, c| on(e, w, c))
+        .on_click(move |e, w, c| {
+            on(e, w, c);
+            w.refresh();
+        })
         .child(
             div()
                 .text_size(px(12.5))
                 .text_color(col(TEXT, 1.0))
                 .child(value),
-        )
-        .child(
-            div()
-                .text_size(px(12.5))
-                .text_color(col(ACCENT, 1.0))
-                .child(if focused && blink { "▎" } else { "  " }.to_string()),
         )
         .child(InputBridge { fh, dash, slot })
         .into_any_element()
@@ -1562,7 +2409,7 @@ fn meter(name: &'static str, val_text: String, frac: f32, color: u32) -> AnyElem
         .gap_2()
         .child(
             div()
-                .w(px(120.0))
+                .w(px(60.0))
                 .text_size(px(12.0))
                 .text_color(col(TEXT, 1.0))
                 .child(name.to_string()),
@@ -1583,7 +2430,7 @@ fn meter(name: &'static str, val_text: String, frac: f32, color: u32) -> AnyElem
         )
         .child(
             div()
-                .w(px(190.0))
+                .w(px(156.0))
                 .text_size(px(12.0))
                 .text_color(col(TEXT_SUB, 1.0))
                 .child(val_text),
@@ -1599,6 +2446,7 @@ fn modal_card(
 ) -> AnyElement {
     div()
         .absolute()
+        .occlude()
         .inset_0()
         .flex()
         .items_center()
@@ -1622,14 +2470,7 @@ fn modal_card(
                         .text_color(col(color, 1.0))
                         .child(title.to_string()),
                 )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .children(body),
-                )
+                .child(div().w_full().flex().flex_col().gap_1().children(body))
                 .child(div().flex().justify_end().gap_2().children(buttons)),
         )
         .into_any_element()
@@ -1637,10 +2478,69 @@ fn modal_card(
 
 fn status_dot(up: bool) -> AnyElement {
     div()
+        .id(ElementId::from(SharedString::from("dot-status")))
+        .tooltip(tip(if up {
+            "서버 실행 중"
+        } else {
+            "서버 응답 확인 전"
+        }))
         .size(px(11.0))
         .rounded_full()
         .bg(col(if up { GREEN } else { RED }, 1.0))
         .into_any_element()
+}
+
+// ---------------- v1.1.2: 도움말 (? 팝업 + 호버 툴팁) ----------------
+const HELP:&str="1. 모델 이름 왼쪽을 눌러 사용할 모델을 선택하세요.\n2. 별칭과 온도는 해당 값을 눌러 편집합니다.\n3. ‘서버 시작’은 설정을 저장한 뒤 서버를 실행합니다.\n4. 실행 중 변경한 설정은 ‘재시작’으로 적용하세요.\n\n‘경로 및 패키지’에서 Basalt와 Hermes 폴더를 지정할 수 있습니다.\nHermes는 별도 프로그램이며 연결 주소는 Hermes에서 설정합니다.\n창을 닫아도 실행 중인 서버는 유지됩니다.";
+
+struct TipView {
+    text: SharedString,
+}
+
+impl Render for TipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1p5()
+            .bg(col(INSET, 1.0))
+            .border_1()
+            .border_color(col(ACCENT, 0.65))
+            .rounded(px(8.0))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(col(TEXT, 1.0))
+                    .child(self.text.clone()),
+            )
+    }
+}
+
+fn tip(text: impl Into<String> + 'static) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text: SharedString = text.into().into();
+    move |_window, cx| {
+        let t = text.clone();
+        cx.new(|_| TipView { text: t }).into()
+    }
+}
+
+/// 세부설정 키의 기능 설명. 근거: D:\Basalt\docs\configuration\index.md (엔진 공식 문서).
+fn cfg_desc(path: &str) -> &'static str {
+    match path {
+        "engine.vision"=>"off · dynamic · cpu · GPU 번호 중 하나를 입력하세요.",
+        "engine.resident-experts" =>
+            "VRAM에 못 들어가는 전문가(Experts)를 페이지 고정 RAM에 상주시켜 스위칭을 빠르게 해요. RAM이 모자라면 파일 매핑으로 돌아갑니다 (Flash-Next 전용).",
+        "engine.expert-cache" =>
+            "VRAM에 상주시킬 전문가 블록(슬롯) 수. auto = 가중치·세션·예약 후 남는 만큼 자동 산정, 숫자 = 그 값 고정(용량 부족하면 시작이 거부될 수 있어요).",
+        "engine.spec" =>
+            "한 번에 검증할 최대 토큰 수입니다. 0 또는 1로 끕니다.",
+        "engine.max-running" =>
+            "동시 처리 요청 슬롯 수 (최대 64). 1이면 요청을 하나씩 직렬 처리하고, 슬롯은 KV 풀을 나눠 써요.",
+        "engine.ram-reserve-mib" =>
+            "시스템 나머지를 위해 비워둘 RAM(MiB). 전문가 계층은 이 값을 뺀 나머지를 사용해요. 0 = 예약 없음 (기본 2048).",
+        "server.request-lines" =>
+            "콘솔/로그에 요청별 요약 줄(속도·토큰 등)을 찍어요.",
+        _ => "",
+    }
 }
 
 // ---------------- 렌더 ----------------
@@ -1648,17 +2548,17 @@ impl Render for Dash {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 부팅 직후 창에 포커스 경로가 없어 키보드 이벤트가 드롭되던 버그 대응:
         // 두 번째 렌더(첫 페인트 이후)에 루트를 1회 포커싱한다.
-        self.focus_try += 1;
-        if self.focus_try == 2 {
+        self.focus_try = self.focus_try.saturating_add(1);
+        if self.focus_try == 2 && self.focus.is_none() && self.modal.is_none() {
             window.focus(&self.root_focus);
         }
-        let rows = self.rows.clone();
+        let card_w = (window.viewport_size().width - px(32.)).min(px(1440.));
+        let rows = &self.rows;
         let modal = self.modal.clone();
-        let vision = self.vision.clone();
+        let vision = cfg_get_path(&self.cfg, "engine.vision");
         let busy = self.busy;
         let up = self.up;
         let focus = self.focus;
-        let blink = self.blink;
         let entity = cx.entity();
 
         // 헤더
@@ -1668,7 +2568,10 @@ impl Render for Dash {
             .unwrap_or_default();
         let sub_info = format!(
             "{}{}{}{}",
-            self.base,
+            {
+                let g = self.shared.lock().unwrap();
+                format!("{}:{}", g.host, g.port)
+            },
             if self.engine.is_empty() {
                 String::new()
             } else {
@@ -1682,6 +2585,8 @@ impl Render for Dash {
             uptime_txt,
         );
         let header = div()
+            .w(card_w)
+            .flex_shrink_0()
             .flex()
             .items_center()
             .gap_3()
@@ -1694,14 +2599,14 @@ impl Render for Dash {
             )
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(12.0))
                     .font_weight(FontWeight(700.0))
                     .px_2()
                     .py_0p5()
                     .bg(col(PURPLE, 0.18))
                     .text_color(col(PURPLE, 1.0))
                     .rounded(px(6.0))
-                    .child("v1.1.1"),
+                    .child(concat!("v", env!("CARGO_PKG_VERSION"))),
             )
             .child(status_dot(up))
             .child(
@@ -1718,65 +2623,96 @@ impl Render for Dash {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_size(px(11.0))
+                    .text_size(px(12.0))
                     .text_color(col(TEXT_SUB, 1.0))
                     .child(sub_info),
+            )
+            .child(
+                div()
+                    .id(ElementId::from(SharedString::from("hlp-btn")))
+                    .tooltip(tip("사용법 / 도움말 보기"))
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(col(ACCENT, 0.65))
+                    .cursor_pointer()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight(700.0))
+                    .text_color(col(ACCENT, 1.0))
+                    .child("?")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.modal = Some(Modal::Note {
+                            text: HELP.to_string(),
+                        });
+                        cx.notify();
+                    })),
             );
 
-        // 경로 카드
-        let mut path_children = vec![lb(
-            "Basalt 경로  (bin\\basalt.exe가 있는 설치 폴더) — Enter 키로 적용",
-        )];
-        path_children.push(
+        let tools = if self.tools_open {
+            // 경로 카드
+            let mut path_children = vec![lb(
+                "Basalt 경로  (bin\\basalt.exe가 있는 설치 폴더) — Enter 키로 적용",
+            )];
+            path_children.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .id(ElementId::from(SharedString::from("tip-fbase")))
+                    .tooltip(tip(
+                        "bin\\basalt.exe가 있는 설치 폴더 — 입력 후 Enter 또는 [적용]",
+                    ))
+                    .child(field_box(
+                        "f-base",
+                        self.displayed_input(0),
+                        focus == Some(Field::Base),
+                        520.0,
+                        0,
+                        self.slot_handles[0].clone(),
+                        entity.clone(),
+                        cx.listener(move |this, _, window, _| {
+                            this.focus = Some(Field::Base);
+                            this.caret[0] = utf16len(&this.base);
+                            let h = this.slot_handles[0].clone();
+                            window.focus(&h);
+                        }),
+                    ))
+                    .child(btn(
+                        "b-autopath",
+                        "자동 찾기".into(),
+                        ACCENT,
+                        100.0,
+                        !busy && !self.scanning,
+                        cx.listener(|this, _, _, _| this.do_auto_path()),
+                    ))
+                    .child(btn(
+                        "b-apply",
+                        "적용".into(),
+                        GREEN,
+                        80.0,
+                        !busy && !self.scanning,
+                        cx.listener(|this, _, _, _| this.do_apply_path()),
+                    ))
+                    .into_any_element(),
+            );
+            path_children.push(lb("Hermes 폴더 · 비우면 자동 탐색"));
+            path_children.push(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(field_box(
-                    "f-base",
-                    self.base.clone(),
-                    focus == Some(Field::Base),
-                    blink,
-                    520.0,
-                    0,
-                    self.slot_handles[0].clone(),
-                    entity.clone(),
-                    cx.listener(move |this, _, window, _| {
-                        this.focus = Some(Field::Base);
-                        this.caret[0] = utf16len(&this.base);
-                        let h = this.slot_handles[0].clone();
-                        window.focus(&h);
-                    }),
-                ))
-                .child(btn(
-                    "b-autopath",
-                    "자동 찾기".into(),
-                    ACCENT,
-                    100.0,
-                    true,
-                    cx.listener(|this, _, _, _| this.do_auto_path()),
-                ))
-                .child(btn(
-                    "b-apply",
-                    "적용".into(),
-                    GREEN,
-                    80.0,
-                    true,
-                    cx.listener(|this, _, _, _| this.do_apply_path()),
-                ))
-                .into_any_element(),
-        );
-        path_children.push(lb("Hermes 경로  (hermes.exe가 있는 폴더 — 'Hermes 실행' 버튼용, Enter로 적용)"));
-        path_children.push(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
+                .id(ElementId::from(SharedString::from("tip-fhermes")))
+                .tooltip(tip("hermes.exe가 있는 폴더를 직접 지정 — 'Hermes 실행' 버튼이 이 경로를 사용, 비우면 자동 탐색"))
                 .child(field_box(
                     "f-hermes",
-                    self.hermes_path.clone(),
+                    self.displayed_input(7),
                     focus == Some(Field::Hermes),
-                    blink,
+
                     520.0,
                     7,
                     self.slot_handles[7].clone(),
@@ -1811,13 +2747,57 @@ impl Render for Dash {
                     !self.pick_pending,
                     cx.listener(|this, _, _, _| this.start_hermes_pick()),
                 ))
+                .child(btn("hermes-apply","적용".into(),GREEN,80.,true,cx.listener(|this,_,_,_|{this.apply_hermes();})))
                 .into_any_element(),
         );
 
+            path_children
+        } else {
+            Vec::new()
+        };
+
+        let tools_btn = btn(
+            "toggle-tools",
+            if self.tools_open {
+                "경로 및 패키지 닫기"
+            } else {
+                "경로 및 패키지"
+            }
+            .into(),
+            TEXT_SUB,
+            144.,
+            true,
+            cx.listener(|this, _, window, cx| {
+                this.tools_open = !this.tools_open;
+                if !this.tools_open {
+                    this.focus = None;
+                    window.focus(&this.root_focus);
+                }
+                cx.notify();
+            }),
+        );
+        let adv_btn = btn(
+            "toggle-adv",
+            if self.adv_open {
+                "고급 설정 닫기"
+            } else {
+                "고급 설정"
+            }
+            .into(),
+            ACCENT,
+            130.,
+            true,
+            cx.listener(|this, _, _, cx| {
+                this.adv_open = !this.adv_open;
+                cx.notify();
+            }),
+        );
         // 제어 카드
-        let mut ctl_children = vec![lb("서버")];
+        let mut ctl_children = vec![];
         ctl_children.push(
             div()
+                .w(card_w)
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -1826,7 +2806,7 @@ impl Render for Dash {
                     "서버 시작".into(),
                     GREEN,
                     110.0,
-                    !busy,
+                    !busy && !up,
                     cx.listener(|this, _, _, _| {
                         this.modal = Some(Modal::Confirm {
                             kind: ConfirmKind::Start,
@@ -1838,7 +2818,7 @@ impl Render for Dash {
                     "중지".into(),
                     RED,
                     80.0,
-                    !busy,
+                    !busy && up,
                     cx.listener(|this, _, _, _| {
                         this.modal = Some(Modal::Confirm {
                             kind: ConfirmKind::Stop,
@@ -1850,7 +2830,7 @@ impl Render for Dash {
                     "재시작".into(),
                     AMBER,
                     90.0,
-                    !busy,
+                    !busy && up,
                     cx.listener(|this, _, _, _| {
                         this.modal = Some(Modal::Confirm {
                             kind: ConfirmKind::Restart,
@@ -1866,18 +2846,8 @@ impl Render for Dash {
                     cx.listener(|this, _, _, _| this.do_save_only()),
                 ))
                 .child(btn(
-                    "b-refresh",
-                    "새로고침".into(),
-                    TEXT_SUB,
-                    95.0,
-                    true,
-                    cx.listener(|this, _, _, _| {
-                        this.shared.lock().unwrap().wake = true;
-                    }),
-                ))
-                .child(btn(
                     "b-openbase",
-                    "폴더 열기".into(),
+                    "설치 폴더".into(),
                     TEXT_SUB,
                     95.0,
                     true,
@@ -1891,33 +2861,103 @@ impl Render for Dash {
                     true,
                     cx.listener(|this, _, _, _| this.open_logs()),
                 ))
-                .child(btn(
-                    "b-hermes",
-                    "Hermes 실행".into(),
-                    PURPLE,
-                    110.0,
-                    true,
-                    cx.listener(|this, _, _, _| this.launch_hermes()),
-                ))
+                .child(
+                    div()
+                        .id(ElementId::from(SharedString::from("tip-bhermes")))
+                        .tooltip(tip(
+                            "'Hermes 경로'에 지정된 경로로 Hermes 채팅을 실행합니다",
+                        ))
+                        .child(btn(
+                            "b-hermes",
+                            "Hermes 실행".into(),
+                            PURPLE,
+                            110.0,
+                            true,
+                            cx.listener(|this, _, _, _| this.launch_hermes()),
+                        )),
+                )
+                .child(
+                    div()
+                        .id(ElementId::from(SharedString::from("tip-bpreset")))
+                        .tooltip(tip(
+                            "내장 카탈로그 51종을 검색·비교해 선택 모델 하나의 편집 초안에만 반영합니다.\n'설정 저장'을 누르기 전까지는 파일이 바뀌지 않아요.",
+                        ))
+                        .child(btn(
+                            "b-preset",
+                            if self.preset_open {
+                                "프리셋 닫기".into()
+                            } else {
+                                "프리셋".into()
+                            },
+                            if self.preset_open {
+                                ACCENT
+                            } else {
+                                PURPLE
+                            },
+                            95.0,
+                            true,
+                            cx.listener(|this, _, _, _| this.preset_open = !this.preset_open),
+                        )),
+                )
+                .child(
+                    div()
+                        .id(ElementId::from(SharedString::from("tip-bhw")))
+                        .tooltip(tip(
+                            "이 PC의 GPU·CPU·RAM·드라이버·CUDA를 백그라운드로 감지해\n목적별 프리셋 후보를 추천합니다.\n수동 사양 입력은 분리되어 있고 이 PC에 자동 적용되지 않아요.",
+                        ))
+                        .child(btn(
+                            "b-hw",
+                            if self.hw_open {
+                                "사양 닫기".into()
+                            } else {
+                                "사양 추천".into()
+                            },
+                            if self.hw_open { ACCENT } else { PURPLE },
+                            95.0,
+                            true,
+                            cx.listener(|this, _, _, _| this.hw_open = !this.hw_open),
+                        )),
+                )
+                .child(
+                    div()
+                        .id(ElementId::from(SharedString::from("tip-brestore")))
+                        .tooltip(tip(
+                            "이 GUI가 설정 저장 시 남긴 백업에서 원하는 시점을 골라 되돌립니다",
+                        ))
+                        .child(btn(
+                            "b-restore",
+                            "백업 복원".into(),
+                            TEXT_SUB,
+                            95.0,
+                            !busy,
+                            cx.listener(|this, _, _, _| this.open_restore()),
+                        )),
+                )
+                .child(
+                    div()
+                        .id(ElementId::from(SharedString::from("tip-bbench")))
+                        .tooltip(tip(
+                            "내 PC에서 basalt-bench/probe를 직접 돌려 속도를 재고,\nprobe 제안을 초안에 반영하고, 마지막 정상 설정으로 복귀합니다.\n서버가 떠 있는 중에는 시작하지 않아요 (GPU 충돌 방지).",
+                        ))
+                        .child(btn(
+                            "b-bench",
+                            if self.bench_open {
+                                "실측·복구 닫기".into()
+                            } else {
+                                "실측·최적화·복구".into()
+                            },
+                            if self.bench_open { ACCENT } else { AMBER },
+                            125.0,
+                            true,
+                            cx.listener(|this, _, _, _| this.bench_open = !this.bench_open),
+                        )),
+                )
+                .child(div().flex_1())
+                .child(tools_btn)
                 .into_any_element(),
         );
-        if busy {
-            ctl_children.push(
-                div()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight(700.0))
-                    .text_color(col(RED, 1.0))
-                    .child(format!(
-                        "⚠ {} — 서버 종료 중이거나 시작 직전일 수 있어요. 이 상태에서 종료하면 프로세스가 고아로 남을 수 있습니다.",
-                        self.status_label
-                    ))
-                    .into_any_element(),
-            );
-        }
-
         // 모델 카드
-        let mut model_children =
-            vec![lb("서버에 올릴 모델  (별칭·온도는 클릭해서 수정, 저장 시 반영)")];
+        let mut model_children = Vec::new();
         let model_rows: Vec<AnyElement> = rows
             .iter()
             .enumerate()
@@ -1925,12 +2965,7 @@ impl Render for Dash {
                 let mark = if r.enabled { "☑" } else { "☐" };
                 let mark_color = if r.enabled { GREEN } else { TEXT_SUB };
                 let file = base_name(&r.path).to_string();
-                let alias_disp: String = if r.alias.chars().count() > 20 {
-                    let t: String = r.alias.chars().take(19).collect();
-                    format!("{t}…")
-                } else {
-                    r.alias.clone()
-                };
+                let alias_disp = format!("별칭  {}", r.alias);
                 div()
                     .flex()
                     .items_center()
@@ -1947,7 +2982,11 @@ impl Render for Dash {
                             .gap_2()
                             .flex_1()
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, _| this.toggle_row(i)))
+                            .tooltip(tip(r.path.clone()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_row(i);
+                                cx.notify();
+                            }))
                             .child(
                                 div()
                                     .text_size(px(14.0))
@@ -1961,26 +3000,55 @@ impl Render for Dash {
                                     .overflow_hidden()
                                     .text_size(px(12.5))
                                     .text_color(col(TEXT, 1.0))
-                                    .child(file.clone()),
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(file),
                             ),
                     )
                     .child(
                         div()
                             .id(ElementId::from(SharedString::from(format!("malias{i}"))))
-                            .w(px(220.0))
+                            .w(px(285.0))
+                            .tooltip(tip(r.alias.clone()))
                             .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
                             .text_size(px(12.5))
                             .text_color(col(ACCENT, 1.0))
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, _| this.open_edit(i, true, window)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_edit(i, true, window);
+                                cx.notify();
+                            }))
                             .child(alias_disp),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::from(SharedString::from(format!("temp{i}"))))
+                            .w(px(100.0))
+                            .text_size(px(12.5))
+                            .text_color(col(AMBER, 1.0))
+                            .cursor_pointer()
+                            .tooltip(tip("클릭하여 온도 수정 · 비워 두면 기본값 사용"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_edit(i, false, window);
+                                cx.notify();
+                            }))
+                            .child(format!(
+                                "온도  {}",
+                                if r.temp.is_empty() { "기본" } else { &r.temp }
+                            )),
                     )
                     .child(
                         div()
                             .w(px(80.0))
                             .text_size(px(12.0))
                             .text_color(col(TEXT_SUB, 1.0))
-                            .child(format!("{:.1} GB", r.size)),
+                            .child(if r.size == 0.0 {
+                                "파일 없음".into()
+                            } else {
+                                format!("{:.1} GB", r.size)
+                            }),
                     )
                     .into_any_element()
             })
@@ -1997,208 +3065,212 @@ impl Render for Dash {
         }
 
         // 의존성 카드
-        let dep_children = vec![
-            lb("의존성 요구 목록 (requirements.txt)  —  요구 할 의존성을 입력하세요."),
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(field_box(
-                    "f-req",
-                    self.req.clone(),
-                    focus == Some(Field::Req),
-                    blink,
-                    520.0,
-                    5,
-                    self.slot_handles[5].clone(),
-                    entity.clone(),
-                    cx.listener(move |this, _, window, _| {
-                        this.focus = Some(Field::Req);
-                        this.caret[5] = utf16len(&this.req);
-                        let h = this.slot_handles[5].clone();
-                        window.focus(&h);
-                    }),
-                ))
-                .child(btn(
-                    "b-rescan",
-                    "재스캔".into(),
-                    ACCENT,
-                    90.0,
-                    true,
-                    cx.listener(|this, _, _, _| this.scan_deps()),
-                ))
-                .child(btn(
-                    "b-install",
-                    "재설치".into(),
-                    AMBER,
-                    90.0,
-                    true,
-                    cx.listener(|this, _, _, _| this.install_deps()),
-                ))
-                .into_any_element(),
-            multiline(&self.deps_msg, 11.5, TEXT_SUB, false),
-            {
-                let dw = (window.viewport_size().width - px(88.0)) / 2.0;
-                let dl = self.deps_lines.clone();
-                let cell = |s: &String| {
-                    let c = if s.starts_with('\u{2714}') {
-                        GREEN
-                    } else if s.starts_with('\u{26a0}') {
-                        AMBER
-                    } else {
-                        RED
-                    };
-                    div()
-                        .w(dw)
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(col(c, 1.0))
-                                .child(s.clone()),
-                        )
-                        .into_any_element()
-                };
-                let col_of = |idx: Vec<usize>| -> AnyElement {
-                    let mut col = div().flex().flex_col().gap_px().flex_shrink_0();
-                    for i in idx {
-                        col = col.child(cell(&dl[i]));
-                    }
-                    col.into_any_element()
-                };
-                let left: Vec<usize> = (0..dl.len()).step_by(2).collect();
-                let right: Vec<usize> = (1..dl.len()).step_by(2).collect();
+        let dep_children = if self.tools_open {
+            vec![
+                lb("Python 패키지 목록 경로 · 비우면 설치 폴더의 requirements.txt 사용"),
                 div()
                     .flex()
+                    .items_center()
                     .gap_2()
-                    .flex_shrink_0()
-                    .child(col_of(left))
-                    .when(!right.is_empty(), |d| d.child(col_of(right)))
-                    .into_any_element()
-            }
-        ];
+                    .child(field_box(
+                        "f-req",
+                        self.displayed_input(5),
+                        focus == Some(Field::Req),
+                        520.0,
+                        5,
+                        self.slot_handles[5].clone(),
+                        entity.clone(),
+                        cx.listener(move |this, _, window, _| {
+                            this.focus = Some(Field::Req);
+                            this.caret[5] = utf16len(&this.req);
+                            let h = this.slot_handles[5].clone();
+                            window.focus(&h);
+                        }),
+                    ))
+                    .child(btn(
+                        "b-rescan",
+                        "검사".into(),
+                        ACCENT,
+                        90.0,
+                        !self.scanning,
+                        cx.listener(|this, _, _, _| this.scan_deps()),
+                    ))
+                    .child(btn(
+                        "b-install",
+                        "설치".into(),
+                        AMBER,
+                        90.0,
+                        !self.scanning,
+                        cx.listener(|this, _, _, _| this.install_deps()),
+                    ))
+                    .into_any_element(),
+                multiline(&self.deps_msg, 11.5, TEXT_SUB, false),
+                {
+                    let dw = (card_w - px(56.0)) / 2.0;
+                    let dl = self.deps_lines.clone();
+                    let cell = |s: &String| {
+                        let c = if s.starts_with('\u{2714}') {
+                            GREEN
+                        } else if s.starts_with('\u{26a0}') {
+                            AMBER
+                        } else {
+                            RED
+                        };
+                        div()
+                            .w(dw)
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(col(c, 1.0))
+                                    .child(s.clone()),
+                            )
+                            .into_any_element()
+                    };
+                    let col_of = |idx: Vec<usize>| -> AnyElement {
+                        let mut col = div().flex().flex_col().gap_px().flex_shrink_0();
+                        for i in idx {
+                            col = col.child(cell(&dl[i]));
+                        }
+                        col.into_any_element()
+                    };
+                    let left: Vec<usize> = (0..dl.len()).step_by(2).collect();
+                    let right: Vec<usize> = (1..dl.len()).step_by(2).collect();
+                    div()
+                        .flex()
+                        .gap_2()
+                        .flex_shrink_0()
+                        .child(col_of(left))
+                        .when(!right.is_empty(), |d| d.child(col_of(right)))
+                        .into_any_element()
+                },
+            ]
+        } else {
+            Vec::new()
+        };
 
         // 서버 설정 카드
-        let cfg_children = vec![
-            lb("서버 설정  (설정 저장 또는 재시작 시 반영)"),
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(lb("Host"))
-                        .child(field_box(
-                            "f-host",
-                            self.host.clone(),
-                            focus == Some(Field::Host),
-                            blink,
-                            140.0,
-                            1,
-                            self.slot_handles[1].clone(),
-                            entity.clone(),
-                            cx.listener(move |this, _, window, _| {
-                                this.focus = Some(Field::Host);
-                                this.caret[1] = utf16len(&this.host);
-                                let h = this.slot_handles[1].clone();
-                                window.focus(&h);
-                            }),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(lb("Port"))
-                        .child(field_box(
-                            "f-port",
-                            self.port.clone(),
-                            focus == Some(Field::Port),
-                            blink,
-                            90.0,
-                            2,
-                            self.slot_handles[2].clone(),
-                            entity.clone(),
-                            cx.listener(move |this, _, window, _| {
-                                this.focus = Some(Field::Port);
-                                this.caret[2] = utf16len(&this.port);
-                                let h = this.slot_handles[2].clone();
-                                window.focus(&h);
-                            }),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(lb("max-context"))
-                        .child(field_box(
-                            "f-ctx",
-                            self.ctx.clone(),
-                            focus == Some(Field::Ctx),
-                            blink,
-                            110.0,
-                            3,
-                            self.slot_handles[3].clone(),
-                            entity.clone(),
-                            cx.listener(move |this, _, window, _| {
-                                this.focus = Some(Field::Ctx);
-                                this.caret[3] = utf16len(&this.ctx);
-                                let h = this.slot_handles[3].clone();
-                                window.focus(&h);
-                            }),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(lb("vram-reserve-mib"))
-                        .child(field_box(
-                            "f-vram",
-                            self.vram.clone(),
-                            focus == Some(Field::Vram),
-                            blink,
-                            110.0,
-                            4,
-                            self.slot_handles[4].clone(),
-                            entity.clone(),
-                            cx.listener(move |this, _, window, _| {
-                                this.focus = Some(Field::Vram);
-                                this.caret[4] = utf16len(&this.vram);
-                                let h = this.slot_handles[4].clone();
-                                window.focus(&h);
-                            }),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(lb("Vision (클릭으로 순환)"))
-                        .child(btn_s(
-                            "b-vision",
-                            format!("Vision: {vision}"),
-                            ACCENT,
-                            150.0,
-                            true,
-                            cx.listener(|this, _, _, _| this.cycle_vision()),
-                        )),
-                )
-                .into_any_element(),
-        ];
+        let cfg_children = vec![div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(lb("호스트"))
+                    .child(field_box(
+                        "f-host",
+                        self.displayed_input(1),
+                        focus == Some(Field::Host),
+                        140.0,
+                        1,
+                        self.slot_handles[1].clone(),
+                        entity.clone(),
+                        cx.listener(move |this, _, window, _| {
+                            this.focus = Some(Field::Host);
+                            this.caret[1] = utf16len(&this.host);
+                            let h = this.slot_handles[1].clone();
+                            window.focus(&h);
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(lb("포트"))
+                    .child(field_box(
+                        "f-port",
+                        self.displayed_input(2),
+                        focus == Some(Field::Port),
+                        90.0,
+                        2,
+                        self.slot_handles[2].clone(),
+                        entity.clone(),
+                        cx.listener(move |this, _, window, _| {
+                            this.focus = Some(Field::Port);
+                            this.caret[2] = utf16len(&this.port);
+                            let h = this.slot_handles[2].clone();
+                            window.focus(&h);
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(lb("컨텍스트 · 토큰"))
+                    .child(field_box(
+                        "f-ctx",
+                        self.displayed_input(3),
+                        focus == Some(Field::Ctx),
+                        110.0,
+                        3,
+                        self.slot_handles[3].clone(),
+                        entity.clone(),
+                        cx.listener(move |this, _, window, _| {
+                            this.focus = Some(Field::Ctx);
+                            this.caret[3] = utf16len(&this.ctx);
+                            let h = this.slot_handles[3].clone();
+                            window.focus(&h);
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(lb("VRAM 예약 · MiB"))
+                    .child(field_box(
+                        "f-vram",
+                        self.displayed_input(4),
+                        focus == Some(Field::Vram),
+                        110.0,
+                        4,
+                        self.slot_handles[4].clone(),
+                        entity.clone(),
+                        cx.listener(move |this, _, window, _| {
+                            this.focus = Some(Field::Vram);
+                            this.caret[4] = utf16len(&this.vram);
+                            let h = this.slot_handles[4].clone();
+                            window.focus(&h);
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(lb("Vision"))
+                    .child(btn(
+                        "b-vision",
+                        if vision.is_empty() {
+                            "기본 (off)".into()
+                        } else {
+                            vision
+                        },
+                        ACCENT,
+                        150.0,
+                        true,
+                        cx.listener(|this, _, window, _| {
+                            this.open_cfg_edit("engine.vision", "Vision", window)
+                        }),
+                    )),
+            )
+            .child(div().flex_1())
+            .child(adv_btn)
+            .into_any_element()];
 
         // 자원 카드
         let vram_txt = self
             .gpu
-            .map(|(_, u, t)| format!("{u:.1} / {t:.1} GB"))
+            .map(|(_, u, t)| format!("{u:.1} / {t:.1} GiB"))
             .unwrap_or_else(|| "—".into());
         let vram_frac = self
             .gpu
@@ -2216,12 +3288,20 @@ impl Render for Dash {
             meter(
                 "RAM",
                 self.ram
-                    .map(|(u, t)| format!("{u:.1} / {t:.1} GB"))
+                    .map(|(u, t)| format!("{u:.1} / {t:.1} GiB"))
                     .unwrap_or_else(|| "—".into()),
                 self.ram
                     .map(|(u, t)| if t > 0.0 { (u / t) as f32 } else { 0.0 })
                     .unwrap_or(0.0),
                 AMBER,
+            ),
+            meter(
+                "GPU",
+                self.gpu
+                    .map(|(v, _, _)| format!("{v:.0}%"))
+                    .unwrap_or_else(|| "—".into()),
+                self.gpu.map_or(0., |(v, _, _)| v as f32 / 100.),
+                PURPLE,
             ),
             meter("VRAM", vram_txt, vram_frac, GREEN),
             meter(
@@ -2257,7 +3337,7 @@ impl Render for Dash {
         // 로그 카드
         let total = self.logs.len();
         let end = total.saturating_sub(self.tail_skip);
-        let start = end.saturating_sub(30);
+        let start = end.saturating_sub(LOG_ROWS);
         let log_lines: Vec<AnyElement> = self
             .logs
             .iter()
@@ -2265,42 +3345,51 @@ impl Render for Dash {
             .take(end - start)
             .map(|l| {
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(12.0))
                     .text_color(col(TEXT, 0.9))
+                    .flex_shrink_0()
+                    .h(px(17.))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
                     .child(l.clone())
                     .into_any_element()
             })
             .collect();
-        let log_children = vec![
-            lb(&format!(
-                "서버 로그  (최근 30줄 · 마우스 휠로 스크롤 · {}줄)",
-                total
-            )),
-            div()
-                .id("logbox")
-                .h(px(160.0))
-                .flex()
-                .flex_col()
-                .gap_px()
-                .p_2()
-                .bg(col(INSET, 1.0))
-                .rounded(px(8.0))
-                .overflow_hidden()
-                .font_family("Consolas")
-                .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, _| {
-                    if let ScrollDelta::Lines(p) = &ev.delta {
-                        let step = (3.0 * p.y.abs()) as usize;
-                        if p.y < 0.0 {
-                            this.tail_skip =
-                                (this.tail_skip + step).min(this.logs.len().saturating_sub(30));
-                        } else {
-                            this.tail_skip = this.tail_skip.saturating_sub(step);
-                        }
-                    }
+        let log_children = vec![div()
+            .id("logbox")
+            .h(px(160.0))
+            .flex()
+            .flex_col()
+            .gap_px()
+            .p_2()
+            .bg(col(INSET, 1.0))
+            .rounded(px(8.0))
+            .overflow_hidden()
+            .font_family("Consolas")
+            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                let y = f32::from(ev.delta.pixel_delta(px(48.)).y);
+                let step = (y.abs() / 16.).ceil() as usize;
+                let old = this.tail_skip;
+                if y > 0. {
+                    this.tail_skip = (old + step).min(this.logs.len().saturating_sub(LOG_ROWS));
+                } else {
+                    this.tail_skip = old.saturating_sub(step);
+                }
+                if old != this.tail_skip {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .when(total == 0, |d| {
+                d.child(lb(if up {
+                    "기존 서버에 연결했습니다. 이전 기록은 로그 폴더에서 확인하세요."
+                } else {
+                    "여기에서 서버를 시작하면 로그가 표시됩니다."
                 }))
-                .children(log_lines)
-                .into_any_element(),
-        ];
+            })
+            .children(log_lines)
+            .into_any_element()];
 
         // 모달
         let overlay: Option<AnyElement> = modal.map(|m| match m {
@@ -2327,7 +3416,7 @@ impl Render for Dash {
             ),
             Modal::Confirm { kind } => {
                 let (title, text, acc) = match kind {
-                    ConfirmKind::Start => ("시작 확인", "Basalt 서버를 시작하시겠습니까?", GREEN),
+                    ConfirmKind::Start => ("시작 확인", "설정을 저장하고 서버를 시작할까요?", GREEN),
                     ConfirmKind::Stop => (
                         "중지 확인",
                         "Basalt 서버를 중지하시겠습니까?\n이 서버로 Hermes 채팅이 구동 중이면 대화가 끊깁니다.",
@@ -2335,7 +3424,7 @@ impl Render for Dash {
                     ),
                     ConfirmKind::Restart => (
                         "재시작 확인",
-                        "Basalt 서버를 재시작하시겠습니까?\n이 서버로 Hermes 채팅이 구동 중이면 대화가 끊깁니다.",
+                        "설정을 저장하고 서버를 재시작할까요?\n이 서버로 Hermes 채팅이 구동 중이면 대화가 끊깁니다.",
                         RED,
                     ),
                 };
@@ -2379,7 +3468,7 @@ impl Render for Dash {
                         .text_size(px(12.0))
                         .text_color(col(TEXT_SUB, 1.0))
                         .child(format!(
-                            "{path} — Enter로 저장, Esc로 취소 · 비우면 설정에서 제거"
+                            "{path} · 비우면 기본값 사용\n{}",cfg_desc(&path)
                         ))
                         .into_any_element(),
                     div()
@@ -2397,17 +3486,7 @@ impl Render for Dash {
                             div()
                                 .text_size(px(13.0))
                                 .text_color(col(TEXT, 1.0))
-                                .child(if self.marked[SLOT_MODAL].is_empty() {
-                                    self.edit_buf.clone()
-                                } else {
-                                    format!("{}▏{}", self.edit_buf, self.marked[SLOT_MODAL])
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(col(ACCENT, 1.0))
-                                .child(if blink { "▎" } else { "  " }.to_string()),
+                                .child(self.displayed_input(SLOT_MODAL)),
                         )
                         .child(InputBridge {
                             fh: self.slot_handles[SLOT_MODAL].clone(),
@@ -2415,6 +3494,7 @@ impl Render for Dash {
                             slot: SLOT_MODAL,
                         })
                         .into_any_element(),
+                    multiline(if self.edit_error.is_empty(){"확인 후 ‘설정 저장’을 눌러 파일에 반영하세요."}else{&self.edit_error},12.,if self.edit_error.is_empty(){TEXT_SUB}else{RED},false),
                 ],
                 vec![
                     btn(
@@ -2427,7 +3507,7 @@ impl Render for Dash {
                     ),
                     btn(
                         "m-cfg-ok",
-                        "저장".into(),
+                        "확인".into(),
                         GREEN,
                         90.0,
                         true,
@@ -2438,7 +3518,7 @@ impl Render for Dash {
             Modal::EditRow {
                 idx: _,
                 alias_mode,
-                value: _,
+
             } => modal_card(
                 if alias_mode { "별칭 수정" } else { "온도 수정" },
                 ACCENT,
@@ -2447,9 +3527,9 @@ impl Render for Dash {
                         .text_size(px(12.0))
                         .text_color(col(TEXT_SUB, 1.0))
                         .child(if alias_mode {
-                            "모델 별칭 (alias) — Enter로 저장, Esc로 취소"
+                            "모델 별칭 · Enter로 확인, Esc로 취소"
                         } else {
-                            "표본 온도(temperature) — 비우면 설정에서 제거 (예: 0.7)"
+                            "온도 · 0 이상의 숫자, 비우면 기본값 사용"
                         })
                         .into_any_element(),
                     div()
@@ -2467,17 +3547,7 @@ impl Render for Dash {
                             div()
                                 .text_size(px(13.0))
                                 .text_color(col(TEXT, 1.0))
-                                .child(if self.marked[SLOT_MODAL].is_empty() {
-                                    self.edit_buf.clone()
-                                } else {
-                                    format!("{}▏{}", self.edit_buf, self.marked[SLOT_MODAL])
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(col(ACCENT, 1.0))
-                                .child(if blink { "▎" } else { "  " }.to_string()),
+                                .child(self.displayed_input(SLOT_MODAL)),
                         )
                         .child(InputBridge {
                             fh: self.slot_handles[SLOT_MODAL].clone(),
@@ -2485,6 +3555,7 @@ impl Render for Dash {
                             slot: SLOT_MODAL,
                         })
                         .into_any_element(),
+                    multiline(if self.edit_error.is_empty(){"확인 후 ‘설정 저장’을 눌러 파일에 반영하세요."}else{&self.edit_error},12.,if self.edit_error.is_empty(){TEXT_SUB}else{RED},false),
                 ],
                 vec![
                     btn(
@@ -2497,7 +3568,7 @@ impl Render for Dash {
                     ),
                     btn(
                         "m-ok2",
-                        "저장".into(),
+                        "확인".into(),
                         GREEN,
                         90.0,
                         true,
@@ -2505,80 +3576,298 @@ impl Render for Dash {
                     ),
                 ],
             ),
+            Modal::PresetDetail { code } => match self.find_preset(&code) {
+                None => modal_card(
+                    "프리셋 상세",
+                    RED,
+                    vec![lb("프리셋을 찾을 수 없어요. 삭제되었을 수 있어요.")],
+                    vec![btn("m-pd-x", "닫기".into(), TEXT_SUB, 90.0, true, cx.listener(|this, _, _, _| this.modal = None))],
+                ),
+                Some(p) => {
+                    let fav = self.favorites.iter().any(|c| *c == p.code);
+                    let mut body: Vec<AnyElement> = vec![
+                        lb(&format!("모델: {}", if p.model.is_empty() { "(확인 불가)" } else { &p.model })),
+                        lb(&format!("파일: {}", if p.pack.is_empty() { "(확인 불가)" } else { &p.pack })),
+                        lb(&format!(
+                            "GPU: {} GiB · RAM: {} · 방식: {} · 동시 요청: {}",
+                            if p.gpus.is_empty() { "확인 불가".to_string() } else { p.gpus.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" + ") },
+                            p.ram.map(|r| format!("{r} GB")).unwrap_or_else(|| "미지정".into()),
+                            p.mode,
+                            p.parallel
+                        )),
+                        lb(&format!(
+                            "문맥: {}K · KV: {} · 이미지: {}",
+                            p.ctx,
+                            if p.kv.is_empty() { "미지정".to_string() } else { p.kv.clone() },
+                            if p.img { "지원" } else { "미확인" }
+                        )),
+                    ];
+                    if !p.note.is_empty() {
+                        body.push(multiline(&format!("메모: {}", p.note), 12.0, TEXT_SUB, false));
+                    }
+                    if !p.guide.is_empty() {
+                        body.push(multiline(&format!("안내: {}", p.guide), 12.0, TEXT_SUB, false));
+                    }
+                    if p.kind == presets::KIND_NOW && !p.personal {
+                        body.push(multiline("내장 '현재 설정'은 카탈로그 작성 당시 스냅샷입니다 — 이 PC의 실제 설정과 다를 수 있어요.", 12.0, AMBER, false));
+                    }
+                    let code_fav = p.code.clone();
+                    let code_clone = p.code.clone();
+                    modal_card(
+                        &format!("프리셋 상세 · {} · {}", p.kind, p.title),
+                        ACCENT,
+                        body,
+                        vec![
+                            btn(
+                                "m-pd-fav",
+                                if fav { "★ 즐겨찾기 해제".into() } else { "☆ 즐겨찾기".into() },
+                                AMBER,
+                                130.0,
+                                true,
+                                cx.listener(move |this, _, _, _| this.toggle_fav(&code_fav)),
+                            ),
+                            btn(
+                                "m-pd-clone",
+                                "개인 복제".into(),
+                                PURPLE,
+                                100.0,
+                                true,
+                                cx.listener(move |this, _, _, _| this.clone_preset(&code_clone)),
+                            ),
+                            btn("m-pd-apply", "적용…".into(), GREEN, 90.0, true, cx.listener(move |this, _, _, _| this.open_preset_apply(code.clone()))),
+                            btn("m-pd-x2", "닫기".into(), TEXT_SUB, 90.0, true, cx.listener(|this, _, _, _| this.modal = None)),
+                        ],
+                    )
+                }
+            },
+            Modal::PresetApply { code, target } => match self.find_preset(&code) {
+                None => modal_card(
+                    "프리셋 적용",
+                    RED,
+                    vec![lb("프리셋을 찾을 수 없어요.")],
+                    vec![btn("m-pa-x", "닫기".into(), TEXT_SUB, 90.0, true, cx.listener(|this, _, _, _| this.modal = None))],
+                ),
+                Some(p) => {
+                    let n_rows = self.rows.len();
+                    let t = target.min(n_rows.saturating_sub(1));
+                    let rowinfo = self.rows.get(t).cloned();
+                    let plan = match &rowinfo {
+                        Some(r) => presets::plan_apply(&p, &self.cfg, &r.path, r.entry.as_ref(), r.enabled, &r.temp),
+                        None => presets::ApplyPlan::default(),
+                    };
+                    let target_name = rowinfo
+                        .as_ref()
+                        .map(|r| base_name(&r.path).to_string())
+                        .unwrap_or_else(|| "(모델 없음)".into());
+                    let mut body: Vec<AnyElement> = vec![multiline(
+                        &format!("프리셋: {} · {}", p.kind, p.title),
+                        13.0,
+                        TEXT,
+                        true,
+                    )];
+                    body.push(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(btn("m-pa-prev", "◀".into(), TEXT_SUB, 40.0, n_rows > 1, cx.listener(move |this, _, _, _| {
+                                if let Some(Modal::PresetApply { target, .. }) = &mut this.modal {
+                                    *target = (*target + n_rows - 1) % n_rows.max(1);
+                                }
+                            })))
+                            .child(multiline(&format!("적용 대상: {target_name}"), 12.5, TEXT, false))
+                            .child(btn("m-pa-next", "▶".into(), TEXT_SUB, 40.0, n_rows > 1, cx.listener(move |this, _, _, _| {
+                                if let Some(Modal::PresetApply { target, .. }) = &mut this.modal {
+                                    *target = (*target + 1) % n_rows.max(1);
+                                }
+                            })))
+                            .into_any_element(),
+                    );
+                    if plan.diff.is_empty() {
+                        body.push(lb("바뀌는 값이 없어요 — 지금 초안과 같습니다."));
+                    }
+                    for d in plan.diff.iter().take(14) {
+                        body.push(lb(&format!("[{}] {} : {} → {}", d.zone, d.key, d.old, d.new)));
+                    }
+                    if plan.diff.len() > 14 {
+                        body.push(lb(&format!("… 외 {}개 변경", plan.diff.len() - 14)));
+                    }
+                    for w in plan.warnings.iter().take(5) {
+                        body.push(multiline(w, 12.0, AMBER, false));
+                    }
+                    body.push(multiline("편집 초안에만 반영됩니다 — '설정 저장'을 누르기 전까지는 파일에 쓰지 않습니다.", 12.0, GREEN, false));
+                    let code_ok = p.code.clone();
+                    modal_card(
+                        "프리셋 적용 · 변경 전후 비교",
+                        GREEN,
+                        body,
+                        vec![
+                            btn("m-pa-cancel", "취소".into(), TEXT_SUB, 90.0, true, cx.listener(|this, _, _, _| this.modal = None)),
+                            btn("m-pa-ok", "초안에 반영".into(), GREEN, 120.0, !self.rows.is_empty(), cx.listener(move |this, _, _, _| this.apply_preset_now(&code_ok, t))),
+                        ],
+                    )
+                }
+            },
+            Modal::PresetSave => modal_card(
+                "개인 프리셋 저장",
+                PURPLE,
+                vec![
+                    lb("현재 모델 초안을 개인 프리셋으로 저장 · 개인 프리셋 파일에만 쓰이고 서버 설정 파일은 그대로입니다"),
+                    div()
+                        .id(ElementId::from("f-psave"))
+                        .track_focus(&self.slot_handles[SLOT_MODAL])
+                        .h(px(34.0))
+                        .flex()
+                        .items_center()
+                        .px_2()
+                        .bg(col(INSET, 1.0))
+                        .border_1()
+                        .border_color(col(ACCENT, 1.0))
+                        .rounded(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(col(TEXT, 1.0))
+                                .child(self.displayed_input(SLOT_MODAL)),
+                        )
+                        .child(InputBridge {
+                            fh: self.slot_handles[SLOT_MODAL].clone(),
+                            dash: entity.clone(),
+                            slot: SLOT_MODAL,
+                        })
+                        .into_any_element(),
+                    multiline(if self.edit_error.is_empty() {"이름을 입력하고 Enter로 확인하세요 (1~60자)."} else { &self.edit_error },12.,if self.edit_error.is_empty(){TEXT_SUB}else{RED},false),
+                ],
+                vec![
+                    btn("m-ps-cancel", "취소".into(), TEXT_SUB, 90.0, true, cx.listener(|this, _, _, _| this.modal = None)),
+                    btn("m-ps-ok", "저장".into(), PURPLE, 90.0, true, cx.listener(|this, _, _, _| this.commit_edit())),
+                ],
+            ),
+            Modal::Restore { sel } => {
+                let mut body: Vec<AnyElement> = vec![lb(
+                    "복원할 백업을 고르세요 · 복원 직전 설정도 백업으로 남습니다 · 서버 재시작부터 적용됩니다",
+                )];
+                for (i, b) in self.backups.iter().enumerate().take(12) {
+                    let name = b.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    body.push(
+                        div()
+                            .id(ElementId::Name(format!("rsrow::{i}").into()))
+                            .flex()
+                            .items_center()
+                            .px_2()
+                            .py_1()
+                            .cursor_pointer()
+                            .rounded(px(6.0))
+                            .bg(if i == sel { col(GREEN, 0.15) } else { col(INSET, 0.4) })
+                            .on_click(cx.listener(move |this, _, _, _| this.modal = Some(Modal::Restore { sel: i })))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(if i == sel { col(GREEN, 1.0) } else { col(TEXT, 0.85) })
+                                    .child(format!("{}{name}", if i == sel { "▶ " } else { "   " })),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                if self.backups.len() > 12 {
+                    body.push(lb(&format!("… 최근 12개만 표시 (전체 {}개)", self.backups.len())));
+                }
+                modal_card(
+                    "이전 설정 복원",
+                    AMBER,
+                    body,
+                    vec![
+                        btn("m-rs-cancel", "취소".into(), TEXT_SUB, 90.0, true, cx.listener(|this, _, _, _| this.modal = None)),
+                        btn("m-rs-ok", "선택 백업 복원".into(), AMBER, 150.0, true, cx.listener(move |this, _, _, _| this.restore_now(sel))),
+                    ],
+                )
+            }
+            // v1.2 3단계: 최적화 제안 확인 (초안 반영 직전) — 변경 전후를 전부 보여준다
+            Modal::Optimize { sugg } => {
+                let plan = bench::plan_suggestions(&self.cfg, sugg.as_slice());
+                let mut body: Vec<AnyElement> = vec![lb(
+                    "'초안에 반영'을 누르면 편집 초안에만 반영되고 파일은 그대로예요 — '설정 저장'과 서버 재시작부터 적용됩니다. 잘못되면 '마지막 정상 설정 복원'으로 되돌릴 수 있어요.",
+                )];
+                if plan.is_empty() {
+                    body.push(multiline(
+                        "반영할 제안이 없어요 (허용 목록 밖이거나 현재 값과 같아요).",
+                        12.0,
+                        AMBER,
+                        false,
+                    ));
+                }
+                for (k, old, new) in plan.iter().take(12) {
+                    body.push(lb(&format!("engine.{k}: {old} → {new}")));
+                }
+                if sugg.len() > plan.len() {
+                    body.push(lb(&format!(
+                        "(제안 {}건 중 {}건만 반영 가능 — 나머지는 허용 목록 밖이에요)",
+                        sugg.len(),
+                        plan.len()
+                    )));
+                }
+                modal_card(
+                    &format!("최적화 제안 반영 · {}건", plan.len()),
+                    PURPLE,
+                    body,
+                    vec![
+                        btn("m-op-cancel", "취소".into(), TEXT_SUB, 90.0, true, cx.listener(|this, _, _, _| this.modal = None)),
+                        btn("m-op-ok", "초안에 반영".into(), PURPLE, 130.0, !plan.is_empty(), cx.listener(|this, _, _, _| this.apply_optimize())),
+                    ],
+                )
+            }
+            // v1.2 3단계: 마지막 정상 설정 복귀 확인
+            Modal::LastGoodRestore => {
+                let body: Vec<AnyElement> = match &self.last_good {
+                    Some(lg) => vec![
+                        lb(&format!("기록: {} · {}", lg.why, lg.stamp())),
+                        lb("복원 직전 현재 설정은 백업으로 남습니다 (삭제 없음). 디스크 파일이 파손된 상태면 파손본을 .broken-…로 보존하고 긴급 복귀합니다."),
+                        multiline("복원 후 '서버 재시작'부터 적용됩니다.", 12.0, AMBER, false),
+                    ],
+                    None => vec![lb("아직 기록이 없어요 — 설정 저장 후 서버가 응답하면 그때부터 기록됩니다.")],
+                };
+                modal_card(
+                    "마지막 정상 설정 복원",
+                    AMBER,
+                    body,
+                    vec![
+                        btn("m-lg-cancel", "취소".into(), TEXT_SUB, 90.0, true, cx.listener(|this, _, _, _| this.modal = None)),
+                        btn("m-lg-ok", "복원".into(), AMBER, 110.0, self.last_good.is_some(), cx.listener(|this, _, _, _| this.restore_last_good())),
+                    ],
+                )
+            }
         });
 
         // gpui flex_col에서 %폭은 자식 min-content에 밀린다 → 뷰포트 기반 px 폭
-        let card_w = window.viewport_size().width - px(32.0);
-        // v1.2 세부설정 확장 섹션 (온도 + config 세부) — 클릭 토글
-        let mut adv_inner: Vec<AnyElement> = Vec::new();
+
+        let mut adv_inner = Vec::new();
         if self.adv_open {
-            adv_inner.push(lb("모델 온도  (클릭하여 수정 — 비우면 설정에서 제거)"));
-            for (i, r) in self.rows.iter().enumerate() {
-                let tv = if r.temp.is_empty() {
-                    "—".to_string()
-                } else {
-                    r.temp.clone()
-                };
-                adv_inner.push(
-                    div()
-                        .id(ElementId::from(SharedString::from(format!("advt{i}"))))
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .bg(col(INSET, 0.5))
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, window, _| {
-                            this.open_edit(i, false, window)
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(12.0))
-                                .text_color(col(TEXT, 1.0))
-                                .child({
-                                    let mut s: String = r.alias.chars().take(30).collect();
-                                    if r.alias.chars().count() > 30 {
-                                        s.push('…');
-                                    }
-                                    s
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(col(AMBER, 1.0))
-                                .child(format!("T {tv}")),
-                        )
-                        .into_any_element(),
-                );
-            }
-            adv_inner.push(lb("config 세부  (basalt_config.json — '설정 저장' 시 반영)"));
             for (path, label, is_bool) in [
-                ("engine.resident-experts", "상주 전문가 (resident-experts)", true),
+                (
+                    "engine.resident-experts",
+                    "상주 전문가 (resident-experts)",
+                    true,
+                ),
                 ("engine.expert-cache", "전문가 캐시 (expert-cache)", false),
-                ("engine.spec", "전문가 수 (spec)", false),
+                ("engine.spec", "추측 윈도우 (spec)", false),
                 ("engine.max-running", "동시 실행 (max-running)", false),
-                ("engine.ram-reserve-mib", "RAM 예약 (ram-reserve-mib)", false),
+                (
+                    "engine.ram-reserve-mib",
+                    "RAM 예약 (ram-reserve-mib)",
+                    false,
+                ),
                 ("server.request-lines", "요청 로그 (request-lines)", true),
             ] {
                 let curv = cfg_get_path(&self.cfg, path);
-                let show = if is_bool {
-                    if curv == "true" {
-                        "켜기"
-                    } else {
-                        "끄기"
-                    }
-                    .to_string()
-                } else if curv.is_empty() {
-                    "미설정".to_string()
+                let show = if curv.is_empty() {
+                    "기본값".to_string()
+                } else if is_bool {
+                    if curv == "true" { "켜짐" } else { "꺼짐" }.to_string()
                 } else {
                     curv.clone()
                 };
                 let p = path.to_string();
+                let p_tip = format!("advc-tip::{p}");
                 let lbl = label.to_string();
                 let lbl_click = lbl.clone();
                 adv_inner.push(
@@ -2599,6 +3888,7 @@ impl Render for Dash {
                                 cx2.notify();
                             } else {
                                 this.open_cfg_edit(&p, &lbl_click, window);
+                                cx2.notify();
                             }
                         }))
                         .child(
@@ -2610,163 +3900,983 @@ impl Render for Dash {
                         )
                         .child(
                             div()
-                                .text_size(px(12.0))
-                                .text_color(col(if is_bool { GREEN } else { ACCENT }, 1.0))
-                                .child(show),
+                                .id(ElementId::Name(p_tip.into()))
+                                .tooltip(tip(if is_bool {
+                                    format!("{}\n기본값 → 켜짐 → 꺼짐 순으로 전환", cfg_desc(path))
+                                } else {
+                                    format!(
+                                        "{}\n클릭하여 편집 · 비우면 기본값 사용",
+                                        cfg_desc(path)
+                                    )
+                                }))
+                                .px_2()
+                                .py_0p5()
+                                .border_1()
+                                .border_color(if is_bool {
+                                    col(GREEN, 0.0)
+                                } else {
+                                    col(ACCENT, 0.7)
+                                })
+                                .rounded(px(6.0))
+                                .bg(col(
+                                    if is_bool { INSET } else { ACCENT },
+                                    if is_bool { 0.5 } else { 0.12 },
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(col(if is_bool { GREEN } else { ACCENT }, 1.0))
+                                        .child(if is_bool { show } else { format!("{show} ✎") }),
+                                ),
                         )
                         .into_any_element(),
                 );
             }
         }
-        let adv_panel = div()
-            .w_full()
+        let mut options = cfg_children;
+        options.extend(adv_inner);
+        let panel_w = (card_w - px(8.)) / 2.;
+        let info = div()
             .flex()
-            .flex_col()
-            .gap_1()
-            .p_3()
-            .bg(col(CARD, 1.0))
-            .border_1()
-            .border_color(col(BORDER, 1.0))
-            .rounded(px(10.0))
-            .child(
+            .gap_2()
+            .flex_shrink_0()
+            .child(card_body(
+                "시스템 자원 및 처리 속도".into(),
+                panel_w,
+                res_children,
+            ))
+            .child(card_body(
+                format!("서버 로그  ·  {total}줄"),
+                panel_w,
+                log_children,
+            ));
+        // v1.2 프리셋 카드 (접이식 — '프리셋' 버튼으로 열기)
+        let preset_children: Vec<AnyElement> = if !self.preset_open {
+            Vec::new()
+        } else {
+            let all = self.all_presets();
+            let opts = presets::filter_options(&all);
+            let matched = presets::filter_presets(&all, &self.p_filter, &self.favorites, &opts);
+            let mut ch: Vec<AnyElement> = Vec::new();
+            // 1행: 검색 + 출처 필터 + 즐겨찾기
+            let mut row1 = div().flex().items_end().gap_2().child(
                 div()
-                    .id(ElementId::from("adv-toggle"))
-                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(lb("검색 (이름·모델·파일·메모)"))
+                    .child(field_box(
+                        "f-pq",
+                        self.displayed_input(8),
+                        focus == Some(Field::Preset),
+                        240.0,
+                        8,
+                        self.slot_handles[8].clone(),
+                        entity.clone(),
+                        cx.listener(|this, _, window, _| {
+                            this.focus = Some(Field::Preset);
+                            this.caret[8] = utf16len(&this.p_filter.q);
+                            let h = this.slot_handles[8].clone();
+                            window.focus(&h);
+                        }),
+                    )),
+            );
+            for (i, name) in ["전체", "현재 설정", "문서 예시", "설계안", "개인"].iter().enumerate() {
+                row1 = row1.child(pbtn(
+                    format!("pkind::{name}"),
+                    (*name).to_string(),
+                    ACCENT,
+                    self.p_filter.kind == i,
+                    cx.listener(move |this, _, _, _| this.p_filter.kind = i),
+                ));
+            }
+            row1 = row1.child(pbtn(
+                "pfav-only".into(),
+                "★ 즐겨찾기".into(),
+                AMBER,
+                self.p_filter.fav,
+                cx.listener(|this, _, _, _| this.p_filter.fav = !this.p_filter.fav),
+            ));
+            row1 = row1.child(div().flex_1()).child(lb(&format!(
+                "{} / {} 표시 · 내장 {} · 개인 {} · 즐겨찾기 {}",
+                matched.len(),
+                all.len(),
+                self.catalog.len(),
+                self.personal.len(),
+                self.favorites.len()
+            )));
+            ch.push(row1.into_any_element());
+            // 2행: 순환 필터 (모델/파일/GPU/RAM/용도)
+            ch.push(
+                div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, _| {
-                        this.adv_open = !this.adv_open;
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(col(ACCENT, 1.0))
-                            .child(if self.adv_open {
-                                "▾ 세부 설정 · 온도"
-                            } else {
-                                "▸ 세부 설정 · 온도"
-                            }
-                            .to_string()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(10.5))
-                            .text_color(col(TEXT_SUB, 1.0))
-                            .child("모델 온도 · config 세부 (클릭으로 펼침)"),
-                    ),
-            )
-            .when(self.adv_open, |d| d.children(adv_inner));
+                    .child(self.cycle_filter(
+                        "c-pfam",
+                        "모델",
+                        self.p_filter.family,
+                        opts.families.clone(),
+                        |d| d.p_filter.family,
+                        |d, i| d.p_filter.family = i,
+                        cx,
+                    ))
+                    .child(self.cycle_filter(
+                        "c-ppack",
+                        "파일",
+                        self.p_filter.pack,
+                        opts.packs.clone(),
+                        |d| d.p_filter.pack,
+                        |d, i| d.p_filter.pack = i,
+                        cx,
+                    ))
+                    .child(self.cycle_filter(
+                        "c-pgpu",
+                        "GPU",
+                        self.p_filter.gpu,
+                        opts.gpus.clone(),
+                        |d| d.p_filter.gpu,
+                        |d, i| d.p_filter.gpu = i,
+                        cx,
+                    ))
+                    .child(self.cycle_filter(
+                        "c-pram",
+                        "RAM",
+                        self.p_filter.ram,
+                        opts.rams.clone(),
+                        |d| d.p_filter.ram,
+                        |d, i| d.p_filter.ram = i,
+                        cx,
+                    ))
+                    .child(self.cycle_filter(
+                        "c-puse",
+                        "용도",
+                        self.p_filter.usef,
+                        opts.uses.clone(),
+                        |d| d.p_filter.usef,
+                        |d, i| d.p_filter.usef = i,
+                        cx,
+                    ))
+                    .when(self.p_filter.family + self.p_filter.pack + self.p_filter.gpu
+                        + self.p_filter.ram + self.p_filter.usef
+                        + self.p_filter.kind
+                        + if self.p_filter.fav { 1 } else { 0 }
+                        + if self.p_filter.q.is_empty() { 0 } else { 1 }
+                        > 0, |d| {
+                        d.child(pbtn(
+                            "pclear".into(),
+                            "필터 해제".into(),
+                            TEXT_SUB,
+                            false,
+                            cx.listener(|this, _, _, _| {
+                                this.p_filter = presets::Filters::default();
+                            }),
+                        ))
+                    })
+                    .into_any_element(),
+            );
+            // 3행: 목록
+            for &i in matched.iter().take(60) {
+                let p = &all[i];
+                let fav = self.favorites.iter().any(|c| *c == p.code);
+                let code = p.code.clone();
+                let code_fav = code.clone();
+                let code_det = code.clone();
+                let code_app = code.clone();
+                let gpus = if p.gpus.is_empty() {
+                    "확인 불가".to_string()
+                } else {
+                    p.gpus.iter().map(|g| format!("{g}")).collect::<Vec<_>>().join(" + ")
+                };
+                let snap = if p.kind == presets::KIND_NOW && !p.personal {
+                    " · 작성 당시 스냅샷"
+                } else {
+                    ""
+                };
+                ch.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(pbtn(
+                            format!("pfav::{code_fav}"),
+                            if fav { "★".into() } else { "☆".into() },
+                            if fav { AMBER } else { TEXT_SUB },
+                            fav,
+                            cx.listener(move |this, _, _, _| this.toggle_fav(&code_fav)),
+                        ))
+                        .child(
+                            div()
+                                .w(px(430.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight(600.0))
+                                        .text_color(col(TEXT, 1.0))
+                                        .child(format!("{} · {}{snap}", p.kind, p.title)),
+                                )
+                                .child(lb(&format!("{} · {}", p.model, p.pack))),
+                        )
+                        .child(div().flex_1().min_w_0().child(lb(&format!(
+                            "{gpus} GiB · RAM {} · {}K · KV {} · {} · 요청 {}{}",
+                            p.ram.map(|r| r.to_string()).unwrap_or_else(|| "미지정".into()),
+                            p.ctx,
+                            if p.kv.is_empty() { "미지정" } else { &p.kv },
+                            p.mode,
+                            p.parallel,
+                            if p.img { " · 이미지" } else { "" }
+                        ))))
+                        .child(btn(
+                            "b-pdetail",
+                            "상세".into(),
+                            ACCENT,
+                            58.0,
+                            true,
+                            cx.listener(move |this, _, _, _| {
+                                this.modal = Some(Modal::PresetDetail { code: code_det.clone() })
+                            }),
+                        ))
+                        .child(btn(
+                            "b-papply",
+                            "적용".into(),
+                            GREEN,
+                            58.0,
+                            true,
+                            cx.listener(move |this, _, _, _| this.open_preset_apply(code_app.clone())),
+                        ))
+                        .into_any_element(),
+                );
+            }
+            if matched.len() > 60 {
+                ch.push(lb(&format!("… 외 {}개 — 검색·필터로 좁혀주세요", matched.len() - 60)));
+            }
+            if matched.is_empty() {
+                ch.push(lb("조건에 맞는 프리셋이 없어요. 필터를 해제하거나 검색어를 지워보세요."));
+            }
+            // 4행: 개인 프리셋 동작
+            ch.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(btn(
+                        "b-psave",
+                        "현재 초안을 개인 저장".into(),
+                        PURPLE,
+                        175.0,
+                        true,
+                        cx.listener(|this, _, window, _| this.open_personal_save(window)),
+                    ))
+                    .child(btn(
+                        "b-pimp",
+                        "JSON 가져오기".into(),
+                        TEXT_SUB,
+                        120.0,
+                        true,
+                        cx.listener(|this, _, _, _| this.pick_folder("가져올 JSON 폴더 선택", true)),
+                    ))
+                    .child(btn(
+                        "b-pexp",
+                        "개인 프리셋 내보내기".into(),
+                        TEXT_SUB,
+                        165.0,
+                        true,
+                        cx.listener(|this, _, _, _| this.export_personal()),
+                    ))
+                    .child(div().flex_1())
+                    .into_any_element(),
+            );
+            ch
+        };
+        // v1.2 2단계: 사양 감지와 추천 카드 (접이식 — '사양 추천' 버튼으로 열기)
+        // 자동 감지와 수동 입력은 완전히 분리된다. 수동 사양은 이 PC에 자동 적용되지 않는다.
+        let hw_children: Vec<AnyElement> = if !self.hw_open {
+            Vec::new()
+        } else {
+            let mut ch: Vec<AnyElement> = Vec::new();
+            // 1행: 모드 토글 + 재감지 + 감지 시각
+            let row1 = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .child(pbtn(
+                    "hwmode0".into(),
+                    "이 PC 자동 감지".into(),
+                    if !self.hw_manual { ACCENT } else { TEXT_SUB },
+                    !self.hw_manual,
+                    cx.listener(|this, _, _, _| this.hw_manual = false),
+                ))
+                .child(pbtn(
+                    "hwmode1".into(),
+                    "다른 PC 수동 입력".into(),
+                    if self.hw_manual { ACCENT } else { TEXT_SUB },
+                    self.hw_manual,
+                    cx.listener(|this, _, _, _| this.hw_manual = true),
+                ))
+                .child(btn(
+                    "b-hwscan",
+                    "재감지".into(),
+                    if self.hw_manual { TEXT_SUB } else { GREEN },
+                    78.0,
+                    !self.hw_manual,
+                    cx.listener(|this, _, _, _| this.re_hw()),
+                ))
+                .child(div().flex_1())
+                .child(lb(&match self.hw.as_ref() {
+                    Some(d) => format!("마지막 감지 {:.0}초 전", (win::now_unix() - d.at).max(0.0)),
+                    None => "감지 중…".into(),
+                }));
+            ch.push(row1.into_any_element());
 
+            // 유효 사양 계산 (수동은 입력 파싱 / 자동은 감지 결과)
+            let (spec, spec_err) = if self.hw_manual {
+                match hw::parse_manual(&self.m_gpu, &self.m_ram, &self.m_drv, self.hw_arch) {
+                    Ok(s) => (s, None),
+                    Err(e) => (hw::Spec::unknown(hw::Source::Manual), Some(e)),
+                }
+            } else {
+                (
+                    self.hw
+                        .as_ref()
+                        .map(|d| d.spec.clone())
+                        .unwrap_or_else(|| hw::Spec::unknown(hw::Source::Auto)),
+                    None,
+                )
+            };
+
+            if self.hw_manual {
+                // 수동 입력 필드 (슬롯 9/10/11)
+                let mut mrow = div().flex().items_end().gap_2().flex_shrink_0();
+                mrow = mrow.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(lb("GPU VRAM GiB · 첫 항목이 주 카드 (예: 32, 16)"))
+                        .child(field_box(
+                            "f-mgpu",
+                            self.displayed_input(9),
+                            focus == Some(Field::ManualGpu),
+                            240.0,
+                            9,
+                            self.slot_handles[9].clone(),
+                            entity.clone(),
+                            cx.listener(|this, _, window, _| {
+                                this.focus = Some(Field::ManualGpu);
+                                this.caret[9] = utf16len(&this.m_gpu);
+                                let h = this.slot_handles[9].clone();
+                                window.focus(&h);
+                            }),
+                        )),
+                );
+                mrow = mrow.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(lb("RAM GiB"))
+                        .child(field_box(
+                            "f-mram",
+                            self.displayed_input(10),
+                            focus == Some(Field::ManualRam),
+                            110.0,
+                            10,
+                            self.slot_handles[10].clone(),
+                            entity.clone(),
+                            cx.listener(|this, _, window, _| {
+                                this.focus = Some(Field::ManualRam);
+                                this.caret[10] = utf16len(&this.m_ram);
+                                let h = this.slot_handles[10].clone();
+                                window.focus(&h);
+                            }),
+                        )),
+                );
+                mrow = mrow.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(lb("드라이버 분기 (예: 591.86)"))
+                        .child(field_box(
+                            "f-mdrv",
+                            self.displayed_input(11),
+                            focus == Some(Field::ManualDriver),
+                            150.0,
+                            11,
+                            self.slot_handles[11].clone(),
+                            entity.clone(),
+                            cx.listener(|this, _, window, _| {
+                                this.focus = Some(Field::ManualDriver);
+                                this.caret[11] = utf16len(&this.m_drv);
+                                let h = this.slot_handles[11].clone();
+                                window.focus(&h);
+                            }),
+                        )),
+                );
+                mrow = mrow.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(lb("GPU 아키텍처"))
+                        .child(pbtn(
+                            "hw-arch".into(),
+                            match self.hw_arch {
+                                0 => "sm_120 (Blackwell)".to_string(),
+                                1 => "sm_89 (Ada)".to_string(),
+                                _ => "확인 불가".to_string(),
+                            },
+                            AMBER,
+                            true,
+                            cx.listener(|this, _, _, _| this.hw_arch = (this.hw_arch + 1) % 3),
+                        )),
+                );
+                ch.push(mrow.into_any_element());
+                ch.push(lb(
+                    "수동 입력은 다른 PC 사양입니다 — 이 PC의 설정을 읽거나 적용하지 않습니다. VRAM은 카드별로 입력하세요(총합 금지).",
+                ));
+            } else {
+                // 자동 감지 요약 — 확인 실패 항목은 '확인 불가'로 그대로 노출
+                let os_line = self
+                    .hw
+                    .as_ref()
+                    .and_then(|d| d.os.clone())
+                    .unwrap_or_else(|| "OS 확인 불가".into());
+                let not_x64 = matches!(self.hw.as_ref().and_then(|d| d.os_x64), Some(false));
+                ch.push(lb(&format!(
+                    "{os_line}{}",
+                    if not_x64 { " · Windows x64 빌드는 x64 Windows에서 실행해야 합니다" } else { "" }
+                )));
+                if spec.cards.is_empty() {
+                    ch.push(lb("GPU 확인 불가 — NVML 응답이 없습니다. '다른 PC 수동 입력'을 이용할 수 있어요"));
+                } else {
+                    for (i, c) in spec.cards.iter().enumerate() {
+                        ch.push(lb(&format!("GPU {} · {}", i + 1, hw::card_line(c))));
+                    }
+                }
+                let drv = spec
+                    .driver
+                    .clone()
+                    .unwrap_or_else(|| "드라이버 확인 불가".into());
+                let cuda_drv = spec
+                    .cuda_driver
+                    .clone()
+                    .map(|v| format!(" · 드라이버 지원 CUDA {v} (설치된 런타임과 별개)"))
+                    .unwrap_or_default();
+                ch.push(lb(&format!("{drv}{cuda_drv}")));
+                if spec.runtime_scanned && spec.cuda_runtime.is_empty() {
+                    ch.push(lb("CUDA 런타임: PATH에서 발견 실패 — CUDA 13 런타임이 없으면 엔진이 0xC0000135로 종료합니다"));
+                } else if !spec.cuda_runtime.is_empty() {
+                    ch.push(lb(&format!("CUDA 런타임: {}", spec.cuda_runtime.join(", "))));
+                }
+                let cpu = match (spec.cores, spec.threads) {
+                    (Some(c), Some(t)) => format!("CPU {c}코어 · {t}스레드"),
+                    (None, Some(t)) => format!("CPU 코어 확인 불가 · {t}스레드"),
+                    (Some(c), None) => format!("CPU {c}코어 · 스레드 확인 불가"),
+                    _ => "CPU 확인 불가".into(),
+                };
+                let ram = match (spec.ram_total_gib, spec.ram_free_gib) {
+                    (Some(t), Some(f)) => format!("{f:.1} / {t:.0} GiB (여유/총)"),
+                    (Some(t), None) => format!("총 {t:.0} GiB · 가용 확인 불가"),
+                    _ => "RAM 확인 불가".into(),
+                };
+                ch.push(lb(&format!("{cpu} · RAM {ram}")));
+                if self.hw.is_some() && self.hw.as_ref().and_then(|d| d.gpu_api.clone()).is_none() {
+                    ch.push(lb("GPU 감지 API(NVML)를 열 수 없어 GPU 항목은 확인 불가입니다"));
+                }
+            }
+
+            // 2행: 목적 선택 + 불확실성 고지
+            let mut goal_row = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .child(lb("목적"));
+            for (i, (name, _)) in hw::GOALS.iter().enumerate() {
+                let active = self.hw_goal == i;
+                goal_row = goal_row.child(pbtn(
+                    format!("hwg{i}"),
+                    (*name).to_string(),
+                    if active { ACCENT } else { TEXT_SUB },
+                    active,
+                    cx.listener(move |this, _, _, _| this.hw_goal = i),
+                ));
+            }
+            ch.push(goal_row.into_any_element());
+            ch.push(lb(hw::goal_note(hw::GOALS[self.hw_goal.min(hw::GOALS.len() - 1)].1)));
+
+            let all = self.all_presets();
+            let verdicts = hw::recommend(&spec, &all);
+            let goal = hw::GOALS[self.hw_goal.min(hw::GOALS.len() - 1)].1;
+            let picks = hw::for_goal(&verdicts, &all, goal, 8);
+            let excluded: Vec<(&Preset, &hw::Verdict)> = all
+                .iter()
+                .zip(verdicts.iter())
+                .filter(|(_, v)| v.fit == hw::Fit::No)
+                .collect();
+
+            if let Some(e) = spec_err.as_ref() {
+                ch.push(multiline(&format!("수동 사양을 읽을 수 없어요 — {e}"), 12.0, RED, false));
+            } else {
+                if picks.is_empty() {
+                    ch.push(lb("남은 후보가 없어요 — 사양 입력을 확인하거나 목적을 바꿔보세요 (제외 사유는 아래 목록)"));
+                }
+                for (p, v) in picks.iter() {
+                    let mark = if v.fit == hw::Fit::Ok { "✔" } else { "⚠" };
+                    let code = p.code.clone();
+                    let code_det = code.clone();
+                    let code_app = code.clone();
+                    let head = format!("{mark} {} · {} · {} ({})", code, p.title, p.pack, p.kind);
+                    let meta = hw::why(p);
+                    let reasons = if v.reasons.is_empty() {
+                        "추가 확인 조건 없음".to_string()
+                    } else {
+                        v.reasons.iter().take(4).cloned().collect::<Vec<_>>().join("\n")
+                    };
+                    ch.push(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(520.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight(600.0))
+                                            .text_color(col(if v.fit == hw::Fit::Ok { TEXT } else { AMBER }, 1.0))
+                                            .child(head),
+                                    )
+                                    .child(lb(&meta))
+                                    .child(multiline(
+                                        &reasons,
+                                        11.5,
+                                        if v.fit == hw::Fit::Ok { TEXT_SUB } else { AMBER },
+                                        false,
+                                    )),
+                            )
+                            .child(btn(
+                                "b-hdet",
+                                "상세".into(),
+                                ACCENT,
+                                58.0,
+                                true,
+                                cx.listener(move |this, _, _, _| {
+                                    this.modal = Some(Modal::PresetDetail { code: code_det.clone() })
+                                }),
+                            ))
+                            .child(btn(
+                                "b-happ",
+                                "적용".into(),
+                                GREEN,
+                                58.0,
+                                true,
+                                cx.listener(move |this, _, _, _| this.open_preset_apply(code_app.clone())),
+                            ))
+                            .into_any_element(),
+                    );
+                }
+                let n_ex = excluded.len();
+                ch.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(pbtn(
+                            "hw-excl".into(),
+                            if self.hw_show_excl {
+                                format!("제외 {n_ex}개 · 접기")
+                            } else {
+                                format!("제외 {n_ex}개 · 사유 보기")
+                            },
+                            RED,
+                            self.hw_show_excl,
+                            cx.listener(|this, _, _, _| this.hw_show_excl = !this.hw_show_excl),
+                        ))
+                        .into_any_element(),
+                );
+                if self.hw_show_excl {
+                    for (p, v) in excluded.iter().take(60) {
+                        let r = v
+                            .reasons
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "근거상 제외".into());
+                        ch.push(lb(&format!("✖ {} · {} — {r}", p.code, p.title)));
+                    }
+                    if n_ex > 60 {
+                        ch.push(lb(&format!("… 외 {}개 — 검색·필터로 좁혀주세요", n_ex - 60)));
+                    }
+                }
+            }
+            ch.push(lb("근거: 카탈로그 설계치와 docs/models·docs/configuration 하드 제약만 사용했습니다. 실행 성공과 속도는 보장하지 않습니다."));
+            ch
+        };
+
+        // v1.2 3단계: 로컬 실측량 · 자동 최적화 · 복구 카드 (접이식 — '실측·최적화·복구' 버튼)
+        let bench_children: Vec<AnyElement> = if !self.bench_open {
+            Vec::new()
+        } else {
+            let mut ch: Vec<AnyElement> = Vec::new();
+            // 1행: 도구 토글 + 대상 모델 순환
+            let tool_lbl = if self.bench_tool == 1 {
+                "도구: basalt-probe · 제안".into()
+            } else {
+                "도구: basalt-bench · 속도".into()
+            };
+            let model_lbl = self
+                .rows
+                .get(self.bench_model)
+                .map(|r| format!("대상 모델: {}", base_name(&r.path)))
+                .unwrap_or_else(|| "대상 모델: (목록 비어 있음)".into());
+            ch.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(btn(
+                        "b-btool",
+                        tool_lbl,
+                        if self.bench_tool == 1 { PURPLE } else { ACCENT },
+                        245.0,
+                        true,
+                        cx.listener(|this, _, _, _| this.bench_tool = (this.bench_tool + 1) % 2),
+                    ))
+                    .child(btn(
+                        "b-bmodel",
+                        model_lbl,
+                        TEXT_SUB,
+                        320.0,
+                        self.rows.len() > 1,
+                        cx.listener(|this, _, _, _| {
+                            if !this.rows.is_empty() {
+                                this.bench_model = (this.bench_model + 1) % this.rows.len();
+                            }
+                        }),
+                    ))
+                    .into_any_element(),
+            );
+            ch.push(lb(if self.bench_tool == 1 {
+                "probe는 이후 릴리스 제거 예고(docs/changelog/0.7.3.md) — 엔진 실행 옵션 제안만 출력하고 아무것도 저장하지 않아요. 속도 수치는 basalt-bench로 재세요."
+            } else {
+                "bench는 엔진을 새로 띄워 실측합니다 — 서버가 먼저 중지돼 있어야 해요(이 GUI는 서버를 자동으로 중지하지 않음). 결과는 개인 폴더의 지역 이력에만 남고 외부 전송은 하지 않습니다(--community 미사용)."
+            }));
+            // 2행: 엔진 플래그 ('--' 이후 · 문서에 있는 것만)
+            ch.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(lb("엔진 플래그 (-- 이후)"))
+                    .child(field_box(
+                        "f-bflags",
+                        self.displayed_input(12),
+                        focus == Some(Field::BenchFlags),
+                        520.0,
+                        12,
+                        self.slot_handles[12].clone(),
+                        entity.clone(),
+                        cx.listener(|this, _, window, _| {
+                            this.focus = Some(Field::BenchFlags);
+                            this.caret[12] = utf16len(&this.bench_flags);
+                            let h = this.slot_handles[12].clone();
+                            window.focus(&h);
+                        }),
+                    ))
+                    .into_any_element(),
+            );
+            // 3행: GPU / 모드 / 시간제한
+            ch.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(lb("GPU"))
+                    .child(field_box(
+                        "f-bgpu",
+                        self.displayed_input(13),
+                        focus == Some(Field::BenchGpu),
+                        110.0,
+                        13,
+                        self.slot_handles[13].clone(),
+                        entity.clone(),
+                        cx.listener(|this, _, window, _| {
+                            this.focus = Some(Field::BenchGpu);
+                            this.caret[13] = utf16len(&this.bench_gpu);
+                            let h = this.slot_handles[13].clone();
+                            window.focus(&h);
+                        }),
+                    ))
+                    .child(lb("모드"))
+                    .child(field_box(
+                        "f-bgpum",
+                        self.displayed_input(14),
+                        focus == Some(Field::BenchGpuMode),
+                        110.0,
+                        14,
+                        self.slot_handles[14].clone(),
+                        entity.clone(),
+                        cx.listener(|this, _, window, _| {
+                            this.focus = Some(Field::BenchGpuMode);
+                            this.caret[14] = utf16len(&this.bench_gpu_mode);
+                            let h = this.slot_handles[14].clone();
+                            window.focus(&h);
+                        }),
+                    ))
+                    .child(lb("제한(초)"))
+                    .child(field_box(
+                        "f-btmo",
+                        self.displayed_input(15),
+                        focus == Some(Field::BenchTimeout),
+                        80.0,
+                        15,
+                        self.slot_handles[15].clone(),
+                        entity.clone(),
+                        cx.listener(|this, _, window, _| {
+                            this.focus = Some(Field::BenchTimeout);
+                            this.caret[15] = utf16len(&this.bench_timeout);
+                            let h = this.slot_handles[15].clone();
+                            window.focus(&h);
+                        }),
+                    ))
+                    .into_any_element(),
+            );
+            ch.push(lb("GPU·모드는 비우면 자동 (예: 0 또는 0,1 · 모드: peer / split). 엔진 플래그는 문서(docs/configuration·docs/probe)에 있는 것만 허용되고 시크릿·경로 탈출은 거부돼요."));
+            // 4행: 실행 / 취소 / 로그 / 제안 반영
+            ch.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(btn(
+                        "b-brun",
+                        if self.bench_run.is_some() {
+                            "실측 중…"
+                        } else {
+                            "실측 실행 (이 PC)"
+                        }
+                        .into(),
+                        GREEN,
+                        175.0,
+                        self.bench_run.is_none() && !busy && !self.up,
+                        cx.listener(|this, _, _, _| this.run_bench()),
+                    ))
+                    .child(btn(
+                        "b-bcancel",
+                        "취소".into(),
+                        RED,
+                        80.0,
+                        self.bench_run.is_some(),
+                        cx.listener(|this, _, _, _| this.cancel_bench()),
+                    ))
+                    .child(btn(
+                        "b-blogs",
+                        "측정 로그".into(),
+                        TEXT_SUB,
+                        95.0,
+                        true,
+                        cx.listener(|this, _, _, _| this.open_bench_logs()),
+                    ))
+                    .child(btn(
+                        "b-bopt",
+                        "probe 제안 반영…".into(),
+                        PURPLE,
+                        165.0,
+                        !busy,
+                        cx.listener(|this, _, _, _| this.open_optimize_modal()),
+                    ))
+                    .into_any_element(),
+            );
+            if self.up {
+                ch.push(multiline(
+                    "서버가 응답 중이에요 — 실측량을 시작할 수 없어요. 서버를 먼저 중지하세요 (Hermes 사용 중이면 확인 후).",
+                    12.0,
+                    RED,
+                    false,
+                ));
+            }
+            if self.bench_pid > 0 {
+                ch.push(lb(&format!(
+                    "진행 중 · PID {} · 로그 {}줄",
+                    self.bench_pid, self.bench_lines
+                )));
+            }
+            // 출력 창 (원시 로그 — 해석 실패 시 이것만 남는다)
+            ch.push(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .bg(col(INSET, 0.6))
+                    .border_1()
+                    .border_color(col(BORDER, 1.0))
+                    .rounded(px(8.0))
+                    .p_3()
+                    .h(px(220.0))
+                    .overflow_hidden()
+                    .child(multiline(
+                        if self.bench_out.is_empty() {
+                            "'실측 실행'을 누르면 로그와 결과가 여기에 표시됩니다."
+                        } else {
+                            &self.bench_out
+                        },
+                        11.5,
+                        TEXT_SUB,
+                        false,
+                    ))
+                    .into_any_element(),
+            );
+            // 이력 (최신 8) + 최근 성공 2건 비교
+            if self.bench_hist.is_empty() {
+                ch.push(lb("아직 저장된 실측 이력이 없어요."));
+            } else {
+                ch.push(lb("이력  ·  최신 8 · 개인 폴더 bench-history.json · 지역 전용"));
+                for e in self.bench_hist.iter().rev().take(8) {
+                    let st = if e.ok() {
+                        "성공".to_string()
+                    } else {
+                        bench::Outcome::from_tag(&e.status).label().to_string()
+                    };
+                    let dec = e.decode_summary().unwrap_or_else(|| "—".into());
+                    ch.push(lb(&format!(
+                        "{} · {} · {} · {} · {:.0}초 · decode {}",
+                        bench::hm(e.at),
+                        e.tool,
+                        e.model,
+                        st,
+                        e.secs,
+                        dec
+                    )));
+                }
+                let oks: Vec<&bench::Entry> = self.bench_hist.iter().filter(|e| e.ok()).collect();
+                if oks.len() >= 2 {
+                    let (a, b) = (oks[oks.len() - 2], oks[oks.len() - 1]);
+                    let why = bench::incomparable_reasons(a, b);
+                    if why.is_empty() {
+                        ch.push(lb("비교  ·  이전 → 최근 (동일 모델·양자화·엔진 버전)"));
+                        for (k, va, vb, dp) in bench::diffs(a, b).iter().take(8) {
+                            let pct = dp.map(|p| format!(" ({:+.1}%)", p)).unwrap_or_default();
+                            ch.push(lb(&format!("  {k}: {va:.1} → {vb:.1}{pct}")));
+                        }
+                    } else {
+                        ch.push(lb("두 실측은 조건이 달라 비교할 수 없어요 —"));
+                        for w in why.iter().take(4) {
+                            ch.push(lb(&format!("  · {w}")));
+                        }
+                    }
+                }
+            }
+            // 복구 섹션
+            match &self.last_good {
+                Some(lg) => ch.push(lb(&format!(
+                    "마지막 정상 설정 기록 있음: {} · {}",
+                    lg.why,
+                    lg.stamp()
+                ))),
+                None => ch.push(lb(
+                    "마지막 정상 설정: 아직 기록 없음 — 설정 저장 후 서버가 응답하면 그때부터 기록돼요.",
+                )),
+            }
+            if basalt::is_corrupted(&self.paths()) {
+                ch.push(multiline(
+                    "현재 설정 파일이 파손돼 있어요 — 아래 복원 버튼이 긴급 복귀로 처리합니다 (파손 파일은 .broken-…로 보존, 삭제 없음).",
+                    12.0,
+                    RED,
+                    false,
+                ));
+            }
+            ch.push(
+                div()
+                    .flex()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(btn(
+                        "b-lgood",
+                        "마지막 정상 설정 복원…".into(),
+                        AMBER,
+                        215.0,
+                        self.last_good.is_some(),
+                        cx.listener(|this, _, _, _| this.modal = Some(Modal::LastGoodRestore)),
+                    ))
+                    .into_any_element(),
+            );
+            ch.push(lb("복원은 현재 상태를 백업/보존한 뒤 되돌리고, 제안은 '설정 저장' 전까지 편집 초안에만 반영됩니다. 모든 조치는 확인 모달을 거쳐요."));
+            ch
+        };
+
+        let selected = rows.iter().filter(|r| r.enabled).count();
         let content = div()
             .id("root")
             .track_focus(&self.root_focus)
             .size_full()
             .min_w_0()
-            .w_full().overflow_y_scroll().track_scroll(&self.scroll)
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .flex()
             .flex_col()
             .gap_2()
             .p_4()
+            .items_center()
             .child(header)
-            .child(card_body("Basalt 경로".into(), card_w, path_children))
-            .child(card_body("서버 제어".into(), card_w, ctl_children))
-            .child(card_body("모델 선택".into(), card_w, model_children))
-            .child(card_body("의존성".into(), card_w, dep_children))
-            .child(card_body("서버 설정".into(), card_w, cfg_children))
-            .child(card_body("자원".into(), card_w, res_children))
-            .child(adv_panel)
-            .child(card_body("로그".into(), card_w, log_children));
+            .children(ctl_children)
+            .child(card_body(
+                format!("모델  ·  {selected} / {} 선택", rows.len()),
+                card_w,
+                model_children,
+            ))
+            .child(card_body("서버 설정".into(), card_w, options))
+            .when(self.preset_open, |d| {
+                d.child(card_body("프리셋  ·  내장 + 개인".into(), card_w, preset_children))
+            })
+            .when(self.hw_open, |d| {
+                d.child(card_body(
+                    "사양과 추천  ·  근거: docs/models·docs/configuration".into(),
+                    card_w,
+                    hw_children,
+                ))
+            })
+            .when(self.bench_open, |d| {
+                d.child(card_body(
+                    "로컬 실측량 · 자동 최적화 · 복구  ·  근거: docs/probe·docs/community".into(),
+                    card_w,
+                    bench_children,
+                ))
+            })
+            .when(self.tools_open, |d| {
+                d.child(card_body(
+                    "경로 및 패키지".into(),
+                    card_w,
+                    tools.into_iter().chain(dep_children).collect(),
+                ))
+            })
+            .child(info);
 
         div()
             .relative()
             .size_full()
             .bg(col(BG, 1.0))
             .text_color(col(TEXT, 1.0))
-            // v1.2: 키 리스너는 최상위 조상에 부착. 모달은 content의 형제라
-            // content에 붙이면 모달 포커스 시 dispatch_path에 안 잡혀
-            // 백스페이스/화살표가 죽어 있었음(12-12 실측: diff bbox = None).
+            // 모달과 본문에 공통으로 키보드 이벤트를 전달한다.
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let ks = ev.keystroke.clone();
                 this.handle_key(&ks, window, cx);
+                cx.notify();
             }))
             .child(content)
             .when_some(overlay, |d, o| d.child(o))
-    }
-}
-
-/// 동적 라벨 버튼 (Vision 등)
-fn btn_s(
-    id: &'static str,
-    label: String,
-    color: u32,
-    width: f32,
-    enabled: bool,
-    on: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    div()
-        .id(ElementId::from(SharedString::from(format!("{id}::{label}"))))
-        .w(px(width))
-        .h(px(30.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(col(color, if enabled { 0.16 } else { 0.07 }))
-        .border_1()
-        .border_color(col(color, if enabled { 0.65 } else { 0.25 }))
-        .rounded(px(8.0))
-        .cursor_pointer()
-        .on_click(move |e, w, c| on(e, w, c))
-        .child(
-            div()
-                .text_size(px(12.5))
-                .font_weight(FontWeight(700.0))
-                .text_color(col(color, 1.0))
-                .child(label),
-        )
-        .into_any_element()
-}
-
-#[cfg(windows)]
-mod win_max {
-    //! 시작 시 1회 자체 최대화. gpui 0.2.2 는 maximize 공개 API 가 없어
-    //! hwnd 를 찾아 SW_MAXIMIZE 를 보낸다(타이틀바 최대화 버튼과 동일 경로라
-    //! PMv2/DPI 처리도 gpui 윈도우 프로시저를 그대로 지난다).
-    //! 단 FindWindowW 는 이 환경에서 이유없이 실패하므로(12-12 실측) 자기 PID 의
-    //! 최상위 가시창을 EnumWindows 로 직접 매칭한다.
-    #[link(name = "user32")]
-    extern "system" {
-        fn EnumWindows(cb: Option<extern "system" fn(h: isize, l: isize) -> i32>, l: isize) -> i32;
-        fn GetWindowThreadProcessId(h: isize, pid: *mut u32) -> u32;
-        fn IsWindowVisible(h: isize) -> i32;
-        fn GetWindowTextLengthW(h: isize) -> i32;
-        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
-    }
-    extern "system" fn gather(h: isize, l: isize) -> i32 {
-        let (want_pid, out) = unsafe { &*(l as *const (u32, *mut isize)) };
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(h, &mut pid) };
-        if pid == *want_pid && unsafe { IsWindowVisible(h) } != 0
-            && unsafe { GetWindowTextLengthW(h) } > 0
-        {
-            unsafe { **out = h };
-        }
-        1
-    }
-    pub fn maximize_once() {
-        let me = std::process::id();
-        for _ in 0..25 {
-            let mut found: isize = 0;
-            let key = (me, &mut found as *mut isize);
-            unsafe { EnumWindows(Some(gather), &key as *const _ as isize) };
-            if found != 0 {
-                unsafe { ShowWindow(found, 3) }; // SW_MAXIMIZE
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
     }
 }
 
@@ -2779,15 +4889,14 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    // Bounds 는 LOGICAL px(gpui PMv2 매니페스트로 창은 Per-Monitor-V2).
-                    // 125% 모니터에서 1500x1160 logical = phys 1875x1450 로 1080p 를
-                    // 넘쳐 하단이 잘렸던 것. 1180x850 logical 은 125% 에서 phys
-                    // 1475x1062 로 1080p 작업영역에 맞고 디자인 폭 1180 과 동일.
-                    size(px(1180.0), px(850.0)),
+                    size(px(1180.0), px(704.0)),
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Basalt 서버 관리자 v1.1.1")),
+                    title: Some(SharedString::from(concat!(
+                        "Basalt 서버 관리자 v",
+                        env!("CARGO_PKG_VERSION")
+                    ))),
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(980.0), px(680.0))),
@@ -2796,24 +4905,22 @@ fn main() {
             move |_window: &mut Window, _cx| dash.clone(),
         )
         .ok();
-        // 창이 뜨면 최대화로 전환(사용자 모니터를 가득 채움; 축소/이동은 자유).
-        std::mem::forget(cx.spawn(async move |_cx: &mut AsyncApp| {
-            win_max::maximize_once();
-        }));
-        // Task 핸들 드롭 취소 방지를 위해 영구 보유 (앱 생명주기 = 루프 생명주기)
-        std::mem::forget(cx.spawn(async move |cx: &mut AsyncApp| {
-            loop {
-                bg.timer(Duration::from_millis(400)).await;
-                let ok = dash2
-                    .update(cx, |d, cx| {
-                        d.tick();
+        cx.spawn(async move |cx: &mut AsyncApp| loop {
+            bg.timer(Duration::from_millis(400)).await;
+            let ok = dash2
+                .update(cx, |d, cx| {
+                    if d.tick() {
                         cx.notify();
-                    })
-                    .is_ok();
-                if !ok {
-                    break;
-                }
+                    }
+                })
+                .is_ok();
+            if !ok {
+                break;
             }
-        }));
+        })
+        .detach();
     });
 }
+
+#[cfg(test)]
+mod tests;

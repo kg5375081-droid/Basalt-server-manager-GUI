@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "models/Hy4-flash-NVFP4.basalt",
+      "gpu": "0,1",
+      "max-context": 65536,
+      "gpu-mode": "peer",
+      "kv": "fp8"
+    }
+  ],
+  "engine": {},
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  }
+}

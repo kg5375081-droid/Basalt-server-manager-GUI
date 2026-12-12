@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "models/DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt",
+      "gpu": "0,1",
+      "max-context": 32768,
+      "gpu-mode": "peer",
+      "kv": "fp8"
+    }
+  ],
+  "engine": {},
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  }
+}

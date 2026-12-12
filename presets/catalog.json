@@ -1,0 +1,1859 @@
+{
+  "basalt": "0.7.3",
+  "platform": "Windows x64 • Blackwell sm_120",
+  "presets": [
+    {
+      "code": "01",
+      "model": "Qwen3.8 Flash-Next",
+      "family": "Qwen3.8-Flash-Next",
+      "gpu": [
+        32
+      ],
+      "ram": 192,
+      "use": "현재 설정",
+      "ctx": 128,
+      "kv": "int8",
+      "note": "현재 PC의 설정을 그대로 보존했습니다. 비교 기준으로 사용하세요. 속도 측정은 하지 않았습니다.",
+      "mode": "single",
+      "img": true,
+      "parallel": 1,
+      "kind": "현재 설정",
+      "guide": "qwen38-flash-next.md",
+      "file": "profiles/Qwen3.8-Flash-Next/01_32GB_128K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "gpu": "0",
+            "kv": "int8",
+            "model": "models/Qwen3.8-FN-NVFP4-DQ8-KO.basalt",
+            "alias": "Qwen3.8-FN-NVFP4-DQ8-KO",
+            "temperature": 0.8
+          }
+        ],
+        "engine": {
+          "max-context": 131072,
+          "resident-experts": true,
+          "expert-cache": "auto",
+          "ram-reserve-mib": 8192,
+          "vram-reserve-mib": 2048,
+          "spec": 16,
+          "vision": "dynamic"
+        },
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080,
+          "request-lines": true
+        }
+      }
+    },
+    {
+      "code": "02",
+      "model": "Qwen3.8 Flash-Next",
+      "family": "Qwen3.8-Flash-Next",
+      "gpu": [
+        32
+      ],
+      "ram": 192,
+      "use": "짧은 대화",
+      "ctx": 32,
+      "kv": "int8",
+      "note": "DQ8-KO용 텍스트 설정입니다. 기존 예약 메모리를 유지하고 spec은 모델 기본값을 사용합니다. 변경 효과는 따로 측정하세요.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen38-flash-next.md",
+      "file": "profiles/Qwen3.8-Flash-Next/02_32GB_32K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen3.8-FN-NVFP4-DQ8-KO.basalt",
+            "gpu": "0",
+            "max-context": 32768,
+            "kv": "int8"
+          }
+        ],
+        "engine": {
+          "resident-experts": true,
+          "expert-cache": "auto",
+          "ram-reserve-mib": 8192,
+          "vram-reserve-mib": 2048
+        },
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "03",
+      "model": "Qwen3.8 Flash-Next",
+      "family": "Qwen3.8-Flash-Next",
+      "gpu": [
+        32
+      ],
+      "ram": 192,
+      "use": "코딩",
+      "ctx": 64,
+      "kv": "int8",
+      "note": "DQ8-KO용 텍스트 설정입니다. 기존 예약 메모리를 유지하고 spec은 모델 기본값을 사용합니다. 변경 효과는 따로 측정하세요.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen38-flash-next.md",
+      "file": "profiles/Qwen3.8-Flash-Next/03_32GB_64K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen3.8-FN-NVFP4-DQ8-KO.basalt",
+            "gpu": "0",
+            "max-context": 65536,
+            "kv": "int8"
+          }
+        ],
+        "engine": {
+          "resident-experts": true,
+          "expert-cache": "auto",
+          "ram-reserve-mib": 8192,
+          "vram-reserve-mib": 2048
+        },
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "04",
+      "model": "Qwen3.8 Flash-Next",
+      "family": "Qwen3.8-Flash-Next",
+      "gpu": [
+        32
+      ],
+      "ram": 192,
+      "use": "장문",
+      "ctx": 128,
+      "kv": "int8",
+      "note": "DQ8-KO용 텍스트 설정입니다. 기존 예약 메모리를 유지하고 spec은 모델 기본값을 사용합니다. 변경 효과는 따로 측정하세요.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen38-flash-next.md",
+      "file": "profiles/Qwen3.8-Flash-Next/04_32GB_128K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen3.8-FN-NVFP4-DQ8-KO.basalt",
+            "gpu": "0",
+            "max-context": 131072,
+            "kv": "int8"
+          }
+        ],
+        "engine": {
+          "resident-experts": true,
+          "expert-cache": "auto",
+          "ram-reserve-mib": 8192,
+          "vram-reserve-mib": 2048
+        },
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "05",
+      "model": "Qwen3.8 Flash-Next",
+      "family": "Qwen3.8-Flash-Next",
+      "gpu": [
+        32
+      ],
+      "ram": 192,
+      "use": "메모리 절약",
+      "ctx": 256,
+      "kv": "q4_0",
+      "note": "DQ8-KO용 텍스트 설정입니다. 기존 예약 메모리를 유지하고 spec은 모델 기본값을 사용합니다. 변경 효과는 따로 측정하세요.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen38-flash-next.md",
+      "file": "profiles/Qwen3.8-Flash-Next/05_32GB_256K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen3.8-FN-NVFP4-DQ8-KO.basalt",
+            "gpu": "0",
+            "max-context": 262144,
+            "kv": "q4_0"
+          }
+        ],
+        "engine": {
+          "resident-experts": true,
+          "expert-cache": "auto",
+          "ram-reserve-mib": 8192,
+          "vram-reserve-mib": 2048
+        },
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "06",
+      "model": "Qwen4 35B A3B",
+      "family": "Qwen4-35B-A3B",
+      "gpu": [
+        32
+      ],
+      "ram": 192,
+      "use": "첫 실행",
+      "ctx": 8,
+      "kv": "int8",
+      "note": "로컬 변형 파일입니다. 원본 모델과 기능 차이가 있을 수 있어 이미지와 동시 처리 설정은 생략했습니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen4-35b-a3b.md",
+      "file": "profiles/Qwen4-35B-A3B/06_32GB_8K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen4-35B-A3B-Heretic-v3-KO-Gate-Q8_0-hfix.basalt",
+            "gpu": "0",
+            "max-context": 8192,
+            "kv": "int8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "07",
+      "model": "Qwen4 35B A3B",
+      "family": "Qwen4-35B-A3B",
+      "gpu": [
+        32
+      ],
+      "ram": 192,
+      "use": "코딩",
+      "ctx": 64,
+      "kv": "int8",
+      "note": "로컬 변형 파일입니다. 원본 모델과 기능 차이가 있을 수 있어 이미지와 동시 처리 설정은 생략했습니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen4-35b-a3b.md",
+      "file": "profiles/Qwen4-35B-A3B/07_32GB_64K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen4-35B-A3B-Heretic-v3-KO-Gate-Q8_0-hfix.basalt",
+            "gpu": "0",
+            "max-context": 65536,
+            "kv": "int8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "08",
+      "model": "Qwen4 35B A3B",
+      "family": "Qwen4-35B-A3B",
+      "gpu": [
+        32
+      ],
+      "ram": 192,
+      "use": "첫 실행",
+      "ctx": 8,
+      "kv": "int8",
+      "note": "로컬 변형 파일입니다. 원본 모델과 기능 차이가 있을 수 있어 이미지와 동시 처리 설정은 생략했습니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen4-35b-a3b.md",
+      "file": "profiles/Qwen4-35B-A3B/08_32GB_8K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen4-35B-A3B-Heretic-v3-KO-Gate-Q8_0-revive.basalt",
+            "gpu": "0",
+            "max-context": 8192,
+            "kv": "int8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "09",
+      "model": "Qwen4 35B A3B",
+      "family": "Qwen4-35B-A3B",
+      "gpu": [
+        32
+      ],
+      "ram": 192,
+      "use": "코딩",
+      "ctx": 64,
+      "kv": "int8",
+      "note": "로컬 변형 파일입니다. 원본 모델과 기능 차이가 있을 수 있어 이미지와 동시 처리 설정은 생략했습니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen4-35b-a3b.md",
+      "file": "profiles/Qwen4-35B-A3B/09_32GB_64K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen4-35B-A3B-Heretic-v3-KO-Gate-Q8_0-revive.basalt",
+            "gpu": "0",
+            "max-context": 65536,
+            "kv": "int8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "10",
+      "model": "Qwen4 35B A3B",
+      "family": "Qwen4-35B-A3B",
+      "gpu": [
+        8
+      ],
+      "ram": null,
+      "use": "메모리 절약",
+      "ctx": 32,
+      "kv": "nvfp4",
+      "note": "이 용량 전용 STQ 파일을 사용하세요. 단일 GPU와 NVMe 직접 읽기 기준입니다. 다른 Qwen4 파일에 그대로 적용하지 마세요.",
+      "mode": "single",
+      "img": true,
+      "parallel": 1,
+      "kind": "문서 예시",
+      "guide": "qwen4-35b-a3b.md",
+      "file": "profiles/Qwen4-35B-A3B/10_8GB_32K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt",
+            "gpu": "0",
+            "max-context": 32768,
+            "kv": "nvfp4",
+            "vision": "dynamic",
+            "ple-io": "direct",
+            "drafter": "mtp"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "11",
+      "model": "Qwen4 35B A3B",
+      "family": "Qwen4-35B-A3B",
+      "gpu": [
+        12
+      ],
+      "ram": null,
+      "use": "메모리 절약",
+      "ctx": 128,
+      "kv": "nvfp4",
+      "note": "이 용량 전용 STQ 파일을 사용하세요. 단일 GPU와 NVMe 직접 읽기 기준입니다. 다른 Qwen4 파일에 그대로 적용하지 마세요.",
+      "mode": "single",
+      "img": true,
+      "parallel": 1,
+      "kind": "문서 예시",
+      "guide": "qwen4-35b-a3b.md",
+      "file": "profiles/Qwen4-35B-A3B/11_12GB_128K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt",
+            "gpu": "0",
+            "max-context": 131072,
+            "kv": "nvfp4",
+            "vision": "dynamic",
+            "ple-io": "direct"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "12",
+      "model": "Qwen4 35B A3B",
+      "family": "Qwen4-35B-A3B",
+      "gpu": [
+        16
+      ],
+      "ram": null,
+      "use": "메모리 절약",
+      "ctx": 256,
+      "kv": "nvfp4",
+      "note": "이 용량 전용 STQ 파일을 사용하세요. 단일 GPU와 NVMe 직접 읽기 기준입니다. 다른 Qwen4 파일에 그대로 적용하지 마세요.",
+      "mode": "single",
+      "img": true,
+      "parallel": 1,
+      "kind": "문서 예시",
+      "guide": "qwen4-35b-a3b.md",
+      "file": "profiles/Qwen4-35B-A3B/12_16GB_256K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt",
+            "gpu": "0",
+            "max-context": 262144,
+            "kv": "nvfp4",
+            "vision": "dynamic",
+            "ple-io": "direct"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "13",
+      "model": "Qwen4 35B A3B",
+      "family": "Qwen4-35B-A3B",
+      "gpu": [
+        16
+      ],
+      "ram": null,
+      "use": "코딩",
+      "ctx": 32,
+      "kv": "int8",
+      "note": "공식 NVFP4 파일 전용입니다. 16GB에서는 일부 전문가가 시스템 RAM에 남습니다. 1M 문맥은 시작 로그와 실제 여유 메모리를 확인하세요.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen4-35b-a3b.md",
+      "file": "profiles/Qwen4-35B-A3B/13_16GB_32K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen4-35B-A3B-NVFP4.basalt",
+            "gpu": "0",
+            "max-context": 32768,
+            "kv": "int8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "14",
+      "model": "Qwen4 35B A3B",
+      "family": "Qwen4-35B-A3B",
+      "gpu": [
+        16
+      ],
+      "ram": null,
+      "use": "이미지",
+      "ctx": 64,
+      "kv": "int8",
+      "note": "공식 NVFP4 파일 전용입니다. 16GB에서는 일부 전문가가 시스템 RAM에 남습니다. 1M 문맥은 시작 로그와 실제 여유 메모리를 확인하세요.",
+      "mode": "single",
+      "img": true,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen4-35b-a3b.md",
+      "file": "profiles/Qwen4-35B-A3B/14_16GB_64K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen4-35B-A3B-NVFP4.basalt",
+            "gpu": "0",
+            "max-context": 65536,
+            "kv": "int8",
+            "vision": "dynamic"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "15",
+      "model": "Qwen4 35B A3B",
+      "family": "Qwen4-35B-A3B",
+      "gpu": [
+        32
+      ],
+      "ram": null,
+      "use": "장문",
+      "ctx": 128,
+      "kv": "int8",
+      "note": "공식 NVFP4 파일 전용입니다. 16GB에서는 일부 전문가가 시스템 RAM에 남습니다. 1M 문맥은 시작 로그와 실제 여유 메모리를 확인하세요.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen4-35b-a3b.md",
+      "file": "profiles/Qwen4-35B-A3B/15_32GB_128K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen4-35B-A3B-NVFP4.basalt",
+            "gpu": "0",
+            "max-context": 131072,
+            "kv": "int8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "16",
+      "model": "Qwen4 35B A3B",
+      "family": "Qwen4-35B-A3B",
+      "gpu": [
+        32
+      ],
+      "ram": null,
+      "use": "동시 요청",
+      "ctx": 32,
+      "kv": "int8",
+      "note": "공식 NVFP4 파일 전용입니다. 16GB에서는 일부 전문가가 시스템 RAM에 남습니다. 1M 문맥은 시작 로그와 실제 여유 메모리를 확인하세요.",
+      "mode": "single",
+      "img": false,
+      "parallel": 4,
+      "kind": "설계안",
+      "guide": "qwen4-35b-a3b.md",
+      "file": "profiles/Qwen4-35B-A3B/16_32GB_32K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen4-35B-A3B-NVFP4.basalt",
+            "gpu": "0",
+            "max-context": 32768,
+            "kv": "int8",
+            "max-running": 4
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "17",
+      "model": "Qwen4 35B A3B",
+      "family": "Qwen4-35B-A3B",
+      "gpu": [
+        32
+      ],
+      "ram": null,
+      "use": "최대 문맥",
+      "ctx": 1024,
+      "kv": "nvfp4",
+      "note": "공식 NVFP4 파일 전용입니다. 16GB에서는 일부 전문가가 시스템 RAM에 남습니다. 1M 문맥은 시작 로그와 실제 여유 메모리를 확인하세요.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen4-35b-a3b.md",
+      "file": "profiles/Qwen4-35B-A3B/17_32GB_1024K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen4-35B-A3B-NVFP4.basalt",
+            "gpu": "0",
+            "max-context": 1048576,
+            "kv": "nvfp4"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "18",
+      "model": "Qwen4 35B A3B",
+      "family": "Qwen4-35B-A3B",
+      "gpu": [
+        96
+      ],
+      "ram": null,
+      "use": "고정밀 가중치",
+      "ctx": 128,
+      "kv": "int8",
+      "note": "MXFP8 가중치 파일 전용입니다. KV 캐시는 별도로 int8을 사용합니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen4-35b-a3b.md",
+      "file": "profiles/Qwen4-35B-A3B/18_96GB_128K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen4-35B-A3B-MXFP8.basalt",
+            "gpu": "0",
+            "max-context": 131072,
+            "kv": "int8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "19",
+      "model": "Qwen3.8 Flash-Next",
+      "family": "Qwen3.8-Flash-Next",
+      "gpu": [
+        16
+      ],
+      "ram": 128,
+      "use": "일반 대화",
+      "ctx": 32,
+      "kv": "int8",
+      "note": "전문가 배치는 자동 계산합니다. GPU 순서, 가용 RAM과 PCIe 대역폭을 확인하세요.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen38-flash-next.md",
+      "file": "profiles/Qwen3.8-Flash-Next/19_16GB_32K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen3.8-FN-NVFP4-DQ6_K.basalt",
+            "gpu": "0",
+            "max-context": 32768,
+            "kv": "int8",
+            "resident-experts": true,
+            "expert-cache": "auto"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "20",
+      "model": "Qwen3.8 Flash-Next",
+      "family": "Qwen3.8-Flash-Next",
+      "gpu": [
+        32
+      ],
+      "ram": 192,
+      "use": "일반 대화",
+      "ctx": 128,
+      "kv": "int8",
+      "note": "전문가 배치는 자동 계산합니다. GPU 순서, 가용 RAM과 PCIe 대역폭을 확인하세요.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen38-flash-next.md",
+      "file": "profiles/Qwen3.8-Flash-Next/20_32GB_128K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen3.8-FN-NVFP4-DQ6_K.basalt",
+            "gpu": "0",
+            "max-context": 131072,
+            "kv": "int8",
+            "resident-experts": true,
+            "expert-cache": "auto"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "21",
+      "model": "Qwen3.8 Flash-Next",
+      "family": "Qwen3.8-Flash-Next",
+      "gpu": [
+        32,
+        16
+      ],
+      "ram": 192,
+      "use": "멀티 GPU",
+      "ctx": 128,
+      "kv": "int8",
+      "note": "전문가 배치는 자동 계산합니다. GPU 순서, 가용 RAM과 PCIe 대역폭을 확인하세요.",
+      "mode": "peer",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen38-flash-next.md",
+      "file": "profiles/Qwen3.8-Flash-Next/21_32+16GB_128K_peer.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen3.8-FN-NVFP4-DQ6_K.basalt",
+            "gpu": "0,1",
+            "max-context": 131072,
+            "gpu-mode": "peer",
+            "kv": "int8",
+            "resident-experts": true,
+            "expert-cache": "auto"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "22",
+      "model": "Qwen3.8 Flash-Next",
+      "family": "Qwen3.8-Flash-Next",
+      "gpu": [
+        32,
+        32
+      ],
+      "ram": 192,
+      "use": "멀티 GPU",
+      "ctx": 256,
+      "kv": "int8",
+      "note": "전문가 배치는 자동 계산합니다. GPU 순서, 가용 RAM과 PCIe 대역폭을 확인하세요.",
+      "mode": "split",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen38-flash-next.md",
+      "file": "profiles/Qwen3.8-Flash-Next/22_32+32GB_256K_split.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen3.8-FN-NVFP4-DQ6_K.basalt",
+            "gpu": "0,1",
+            "max-context": 262144,
+            "gpu-mode": "split",
+            "kv": "int8",
+            "resident-experts": true,
+            "expert-cache": "auto"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "23",
+      "model": "Qwen3.8 27B",
+      "family": "Qwen3.8-27B",
+      "gpu": [
+        32
+      ],
+      "ram": null,
+      "use": "짧은 대화",
+      "ctx": 32,
+      "kv": "fp16",
+      "note": "32GB 한 장 기준입니다. 모델 가중치와 캐시가 GPU에 함께 들어가야 합니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen38-27b.md",
+      "file": "profiles/Qwen3.8-27B/23_32GB_32K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen3.8-27B-QUASAR-NVFP4.basalt",
+            "gpu": "0",
+            "max-context": 32768,
+            "kv": "fp16"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "24",
+      "model": "Qwen3.8 27B",
+      "family": "Qwen3.8-27B",
+      "gpu": [
+        32
+      ],
+      "ram": null,
+      "use": "장문",
+      "ctx": 128,
+      "kv": "fp16",
+      "note": "32GB 한 장 기준입니다. 모델 가중치와 캐시가 GPU에 함께 들어가야 합니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen38-27b.md",
+      "file": "profiles/Qwen3.8-27B/24_32GB_128K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen3.8-27B-QUASAR-NVFP4.basalt",
+            "gpu": "0",
+            "max-context": 131072,
+            "kv": "fp16"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "25",
+      "model": "Qwen3.8 27B",
+      "family": "Qwen3.8-27B",
+      "gpu": [
+        32
+      ],
+      "ram": null,
+      "use": "최대 문맥",
+      "ctx": 256,
+      "kv": "int8",
+      "note": "32GB 한 장 기준입니다. 모델 가중치와 캐시가 GPU에 함께 들어가야 합니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen38-27b.md",
+      "file": "profiles/Qwen3.8-27B/25_32GB_256K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen3.8-27B-QUASAR-NVFP4.basalt",
+            "gpu": "0",
+            "max-context": 262144,
+            "kv": "int8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "26",
+      "model": "Qwen3.8 27B",
+      "family": "Qwen3.8-27B",
+      "gpu": [
+        32
+      ],
+      "ram": null,
+      "use": "이미지",
+      "ctx": 64,
+      "kv": "int8",
+      "note": "32GB 한 장 기준입니다. 모델 가중치와 캐시가 GPU에 함께 들어가야 합니다.",
+      "mode": "single",
+      "img": true,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen38-27b.md",
+      "file": "profiles/Qwen3.8-27B/26_32GB_64K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen3.8-27B-QUASAR-NVFP4.basalt",
+            "gpu": "0",
+            "max-context": 65536,
+            "kv": "int8",
+            "vision": "dynamic"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "27",
+      "model": "Qwen3.6 35B A3B",
+      "family": "Qwen3.6-35B-A3B",
+      "gpu": [
+        32
+      ],
+      "ram": null,
+      "use": "코딩",
+      "ctx": 32,
+      "kv": "int8",
+      "note": "가중치만 약 21.1GiB를 사용합니다. 단일 GPU 전용입니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen36-35b-a3b.md",
+      "file": "profiles/Qwen3.6-35B-A3B/27_32GB_32K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen3.6-35B-A3B-NVFP4.basalt",
+            "gpu": "0",
+            "max-context": 32768,
+            "kv": "int8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "28",
+      "model": "Qwen3.6 35B A3B",
+      "family": "Qwen3.6-35B-A3B",
+      "gpu": [
+        32
+      ],
+      "ram": null,
+      "use": "장문",
+      "ctx": 128,
+      "kv": "int8",
+      "note": "가중치만 약 21.1GiB를 사용합니다. 단일 GPU 전용입니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "qwen36-35b-a3b.md",
+      "file": "profiles/Qwen3.6-35B-A3B/28_32GB_128K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Qwen3.6-35B-A3B-NVFP4.basalt",
+            "gpu": "0",
+            "max-context": 131072,
+            "kv": "int8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "29",
+      "model": "Gemma 4 26B A4B",
+      "family": "Gemma-4-26B-A4B",
+      "gpu": [
+        16
+      ],
+      "ram": null,
+      "use": "이미지",
+      "ctx": 64,
+      "kv": "fp16",
+      "note": "비전 프로젝터가 포함된 파일을 사용하세요. 한 요청 기준입니다.",
+      "mode": "single",
+      "img": true,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "gemma4.md",
+      "file": "profiles/Gemma-4-26B-A4B/29_16GB_64K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Gemma-4-26B-A4B-it-NVFP4-F8.basalt",
+            "gpu": "0",
+            "max-context": 65536,
+            "kv": "fp16",
+            "vision": "dynamic"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "30",
+      "model": "Gemma 4 26B A4B",
+      "family": "Gemma-4-26B-A4B",
+      "gpu": [
+        32
+      ],
+      "ram": null,
+      "use": "장문",
+      "ctx": 256,
+      "kv": "fp16",
+      "note": "비전 프로젝터가 포함된 파일을 사용하세요. 한 요청 기준입니다.",
+      "mode": "single",
+      "img": true,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "gemma4.md",
+      "file": "profiles/Gemma-4-26B-A4B/30_32GB_256K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Gemma-4-26B-A4B-it-NVFP4-F8.basalt",
+            "gpu": "0",
+            "max-context": 262144,
+            "kv": "fp16",
+            "vision": "dynamic"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "31",
+      "model": "Gemma 4 31B",
+      "family": "Gemma-4-31B",
+      "gpu": [
+        32
+      ],
+      "ram": null,
+      "use": "이미지",
+      "ctx": 64,
+      "kv": "fp16",
+      "note": "비전 프로젝터가 포함된 파일을 사용하세요. 한 요청 기준입니다.",
+      "mode": "single",
+      "img": true,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "gemma4.md",
+      "file": "profiles/Gemma-4-31B/31_32GB_64K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Gemma-4-31B-it-NVFP4-F8.basalt",
+            "gpu": "0",
+            "max-context": 65536,
+            "kv": "fp16",
+            "vision": "dynamic"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "32",
+      "model": "Gemma 4 31B",
+      "family": "Gemma-4-31B",
+      "gpu": [
+        32
+      ],
+      "ram": null,
+      "use": "장문",
+      "ctx": 128,
+      "kv": "fp8",
+      "note": "비전 프로젝터가 포함된 파일을 사용하세요. 한 요청 기준입니다.",
+      "mode": "single",
+      "img": true,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "gemma4.md",
+      "file": "profiles/Gemma-4-31B/32_32GB_128K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Gemma-4-31B-it-NVFP4-F8.basalt",
+            "gpu": "0",
+            "max-context": 131072,
+            "kv": "fp8",
+            "vision": "dynamic"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "33",
+      "model": "Gemma 4 12B",
+      "family": "Gemma-4-12B",
+      "gpu": [
+        16
+      ],
+      "ram": null,
+      "use": "텍스트 전용",
+      "ctx": 32,
+      "kv": "fp16",
+      "note": "12B는 텍스트만 지원합니다. 한 요청 기준입니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "gemma4.md",
+      "file": "profiles/Gemma-4-12B/33_16GB_32K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Gemma-4-12B-it-F8.basalt",
+            "gpu": "0",
+            "max-context": 32768,
+            "kv": "fp16"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "34",
+      "model": "Gemma 4 12B",
+      "family": "Gemma-4-12B",
+      "gpu": [
+        16
+      ],
+      "ram": null,
+      "use": "장문",
+      "ctx": 128,
+      "kv": "fp8",
+      "note": "12B는 텍스트만 지원합니다. 한 요청 기준입니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "gemma4.md",
+      "file": "profiles/Gemma-4-12B/34_16GB_128K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Gemma-4-12B-it-F8.basalt",
+            "gpu": "0",
+            "max-context": 131072,
+            "kv": "fp8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "35",
+      "model": "Gemma 4 12B",
+      "family": "Gemma-4-12B",
+      "gpu": [
+        32
+      ],
+      "ram": null,
+      "use": "장문",
+      "ctx": 256,
+      "kv": "fp16",
+      "note": "12B는 텍스트만 지원합니다. 한 요청 기준입니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "gemma4.md",
+      "file": "profiles/Gemma-4-12B/35_32GB_256K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Gemma-4-12B-it-F8.basalt",
+            "gpu": "0",
+            "max-context": 262144,
+            "kv": "fp16"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "36",
+      "model": "Inkling 2 Mini",
+      "family": "Inkling-2-Mini",
+      "gpu": [
+        16
+      ],
+      "ram": null,
+      "use": "일반 대화",
+      "ctx": 32,
+      "kv": "fp8",
+      "note": "긴 문맥에서는 일부 전문가를 RAM으로 이동할 수 있습니다. 모델이 요구하는 VRAM 여유분을 자동으로 둡니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "inkling2.md",
+      "file": "profiles/Inkling-2-Mini/36_16GB_32K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Inkling-2-Mini-NVFP4-MX8.basalt",
+            "gpu": "0",
+            "max-context": 32768,
+            "kv": "fp8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "37",
+      "model": "Inkling 2 Mini",
+      "family": "Inkling-2-Mini",
+      "gpu": [
+        32
+      ],
+      "ram": null,
+      "use": "일반 대화",
+      "ctx": 256,
+      "kv": "fp8",
+      "note": "긴 문맥에서는 일부 전문가를 RAM으로 이동할 수 있습니다. 모델이 요구하는 VRAM 여유분을 자동으로 둡니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "inkling2.md",
+      "file": "profiles/Inkling-2-Mini/37_32GB_256K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Inkling-2-Mini-NVFP4-MX8.basalt",
+            "gpu": "0",
+            "max-context": 262144,
+            "kv": "fp8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "38",
+      "model": "Inkling 2 Mini",
+      "family": "Inkling-2-Mini",
+      "gpu": [
+        32
+      ],
+      "ram": null,
+      "use": "최대 문맥",
+      "ctx": 1024,
+      "kv": "fp8",
+      "note": "긴 문맥에서는 일부 전문가를 RAM으로 이동할 수 있습니다. 모델이 요구하는 VRAM 여유분을 자동으로 둡니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "inkling2.md",
+      "file": "profiles/Inkling-2-Mini/38_32GB_1024K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Inkling-2-Mini-NVFP4-MX8.basalt",
+            "gpu": "0",
+            "max-context": 1048576,
+            "kv": "fp8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "39",
+      "model": "Inkling 2 Mini",
+      "family": "Inkling-2-Mini",
+      "gpu": [
+        16,
+        16
+      ],
+      "ram": null,
+      "use": "멀티 GPU",
+      "ctx": 64,
+      "kv": "fp8",
+      "note": "긴 문맥에서는 일부 전문가를 RAM으로 이동할 수 있습니다. 모델이 요구하는 VRAM 여유분을 자동으로 둡니다.",
+      "mode": "split",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "inkling2.md",
+      "file": "profiles/Inkling-2-Mini/39_16+16GB_64K_split.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Inkling-2-Mini-NVFP4-MX8.basalt",
+            "gpu": "0,1",
+            "max-context": 65536,
+            "gpu-mode": "split",
+            "kv": "fp8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "40",
+      "model": "Hy4-flash",
+      "family": "Hy4-flash",
+      "gpu": [
+        32
+      ],
+      "ram": 128,
+      "use": "일반 대화",
+      "ctx": 64,
+      "kv": "fp8",
+      "note": "공식 NVFP4 팩 기준입니다. 하이브리드 양자화는 RAM 요구량이 다릅니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "hy4-flash.md",
+      "file": "profiles/Hy4-flash/40_32GB_64K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Hy4-flash-NVFP4.basalt",
+            "gpu": "0",
+            "max-context": 65536,
+            "kv": "fp8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "41",
+      "model": "Hy4-flash",
+      "family": "Hy4-flash",
+      "gpu": [
+        32,
+        16
+      ],
+      "ram": 128,
+      "use": "멀티 GPU",
+      "ctx": 64,
+      "kv": "fp8",
+      "note": "공식 NVFP4 팩 기준입니다. 하이브리드 양자화는 RAM 요구량이 다릅니다.",
+      "mode": "peer",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "hy4-flash.md",
+      "file": "profiles/Hy4-flash/41_32+16GB_64K_peer.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Hy4-flash-NVFP4.basalt",
+            "gpu": "0,1",
+            "max-context": 65536,
+            "gpu-mode": "peer",
+            "kv": "fp8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "42",
+      "model": "Hy4-flash",
+      "family": "Hy4-flash",
+      "gpu": [
+        16,
+        16
+      ],
+      "ram": 128,
+      "use": "멀티 GPU",
+      "ctx": 64,
+      "kv": "fp8",
+      "note": "공식 NVFP4 팩 기준입니다. 하이브리드 양자화는 RAM 요구량이 다릅니다.",
+      "mode": "split",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "hy4-flash.md",
+      "file": "profiles/Hy4-flash/42_16+16GB_64K_split.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/Hy4-flash-NVFP4.basalt",
+            "gpu": "0,1",
+            "max-context": 65536,
+            "gpu-mode": "split",
+            "kv": "fp8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "43",
+      "model": "DeepSeek V4.1 Flash",
+      "family": "DeepSeek-V4.1-Flash",
+      "gpu": [
+        32
+      ],
+      "ram": 192,
+      "use": "일반 대화",
+      "ctx": 32,
+      "kv": "fp8",
+      "note": "UD-IQ1_M 전용입니다. RAM이 부족하면 SSD 읽기가 늘어날 수 있습니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "deepseek41.md",
+      "file": "profiles/DeepSeek-V4.1-Flash/43_32GB_32K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt",
+            "gpu": "0",
+            "max-context": 32768,
+            "kv": "fp8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "44",
+      "model": "DeepSeek V4.1 Flash",
+      "family": "DeepSeek-V4.1-Flash",
+      "gpu": [
+        32,
+        16
+      ],
+      "ram": 192,
+      "use": "멀티 GPU",
+      "ctx": 32,
+      "kv": "fp8",
+      "note": "UD-IQ1_M 전용입니다. RAM이 부족하면 SSD 읽기가 늘어날 수 있습니다.",
+      "mode": "peer",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "deepseek41.md",
+      "file": "profiles/DeepSeek-V4.1-Flash/44_32+16GB_32K_peer.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt",
+            "gpu": "0,1",
+            "max-context": 32768,
+            "gpu-mode": "peer",
+            "kv": "fp8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "45",
+      "model": "DeepSeek V4.1 Flash",
+      "family": "DeepSeek-V4.1-Flash",
+      "gpu": [
+        32
+      ],
+      "ram": 128,
+      "use": "메모리 절약",
+      "ctx": 8,
+      "kv": "fp8",
+      "note": "STQ용 단일 GPU 시작점입니다. 해당 팩은 peer를 지원하지 않습니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "deepseek41.md",
+      "file": "profiles/DeepSeek-V4.1-Flash/45_32GB_8K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt",
+            "gpu": "0",
+            "max-context": 8192,
+            "kv": "fp8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "46",
+      "model": "DeepSeek V4.1 Flash",
+      "family": "DeepSeek-V4.1-Flash",
+      "gpu": [
+        32
+      ],
+      "ram": 192,
+      "use": "메모리 절약",
+      "ctx": 8,
+      "kv": "fp8",
+      "note": "STQ용 단일 GPU 시작점입니다. 해당 팩은 peer를 지원하지 않습니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "deepseek41.md",
+      "file": "profiles/DeepSeek-V4.1-Flash/46_32GB_8K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/DeepSeek-V4.1-Flash-1017-STQ-FullLoopCoda.basalt",
+            "gpu": "0",
+            "max-context": 8192,
+            "kv": "fp8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "47",
+      "model": "DeepSeek V4.1 Flash",
+      "family": "DeepSeek-V4.1-Flash",
+      "gpu": [
+        32
+      ],
+      "ram": 320,
+      "use": "대용량 RAM",
+      "ctx": 32,
+      "kv": "fp8",
+      "note": "NVFP4 파일만 약 428GB입니다. RAM이 부족하면 SSD에서 읽는 양이 증가합니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "deepseek41.md",
+      "file": "profiles/DeepSeek-V4.1-Flash/47_32GB_32K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/DeepSeek-V4.1-Flash-1017-NVFP4.basalt",
+            "gpu": "0",
+            "max-context": 32768,
+            "kv": "fp8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "48",
+      "model": "ERNIE 5.5 Flash",
+      "family": "ERNIE-5.5-Flash",
+      "gpu": [
+        32
+      ],
+      "ram": 192,
+      "use": "텍스트 전용",
+      "ctx": 32,
+      "kv": "fp8",
+      "note": "한 번에 요청 하나만 처리합니다. 동시 실행 옵션은 생략했습니다.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "ernie55.md",
+      "file": "profiles/ERNIE-5.5-Flash/48_32GB_32K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/ERNIE-5.5-Flash-Preview-MXFP4.basalt",
+            "gpu": "0",
+            "max-context": 32768,
+            "kv": "fp8"
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "49",
+      "model": "ERNIE 5.5 Flash",
+      "family": "ERNIE-5.5-Flash",
+      "gpu": [
+        16,
+        16
+      ],
+      "ram": 192,
+      "use": "멀티 GPU",
+      "ctx": 256,
+      "kv": "fp8",
+      "note": "공식 예시의 GPU와 메모리 옵션을 사용합니다. CPU 작업자 수와 디스크 캐시는 장치마다 달라 생략했습니다.",
+      "mode": "peer",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "ernie55.md",
+      "file": "profiles/ERNIE-5.5-Flash/49_16+16GB_256K_peer.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/ERNIE-5.5-Flash-Preview-MXFP4.basalt",
+            "gpu": "0,1",
+            "max-context": 262144,
+            "gpu-mode": "peer",
+            "kv": "fp8",
+            "ram-reserve-mib": 24576,
+            "spec": 8
+          }
+        ],
+        "engine": {
+          "peer-reserve-mib": 350
+        },
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "50",
+      "model": "GLM-5.3-Flash",
+      "family": "GLM-5.3-Flash",
+      "gpu": [
+        16
+      ],
+      "ram": 128,
+      "use": "텍스트 전용",
+      "ctx": 8,
+      "kv": "자동",
+      "note": "직접 변환한 IQ1_S 팩이 필요합니다. RAM에 약 78GiB의 전문가 데이터가 올라갑니다. 단일 요청으로 시작하세요.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "glm-5-3-flash.md",
+      "file": "profiles/GLM-5.3-Flash/50_16GB_8K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/GLM5.3-Flash-UD-IQ1_S.basalt",
+            "gpu": "0",
+            "max-context": 8192
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    },
+    {
+      "code": "51",
+      "model": "GLM-5.3-Flash",
+      "family": "GLM-5.3-Flash",
+      "gpu": [
+        32
+      ],
+      "ram": 128,
+      "use": "텍스트 전용",
+      "ctx": 32,
+      "kv": "자동",
+      "note": "직접 변환한 IQ1_S 팩이 필요합니다. RAM에 약 78GiB의 전문가 데이터가 올라갑니다. 단일 요청으로 시작하세요.",
+      "mode": "single",
+      "img": false,
+      "parallel": 1,
+      "kind": "설계안",
+      "guide": "glm-5-3-flash.md",
+      "file": "profiles/GLM-5.3-Flash/51_32GB_32K_single.json",
+      "config": {
+        "version": 2,
+        "models": [
+          {
+            "model": "models/GLM5.3-Flash-UD-IQ1_S.basalt",
+            "gpu": "0",
+            "max-context": 32768
+          }
+        ],
+        "engine": {},
+        "server": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      }
+    }
+  ]
+}

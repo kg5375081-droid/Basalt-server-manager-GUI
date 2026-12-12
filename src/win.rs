@@ -188,3 +188,130 @@ pub fn mounted_drives() -> Vec<char> {
         .filter(|&c| mask & (1u32 << (c as u32 - 'A' as u32)) != 0)
         .collect()
 }
+
+// ---------- v1.2 2단계: CPU 코어/스레드, OS 정보 ----------
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LpiEntry {
+    processor_mask: usize,
+    relationship: u32,
+    _union: [u8; 8], // SYSTEM_LOGICAL_PROCESSOR_INFORMATION(ABI 크기 유지)
+}
+
+#[repr(C)]
+#[allow(dead_code)] // ABI 레이아웃 유지용: 읽지 않는 필드도 크기 확보가 필요
+struct SystemInfo {
+    w_processor_architecture: u16,
+    w_reserved: u16,
+    dw_page_size: u32,
+    lp_min_app_address: *mut c_void,
+    lp_max_app_address: *mut c_void,
+    dw_active_processor_mask: usize,
+    dw_number_of_processors: u32,
+    dw_reserved2: u32,
+}
+
+#[repr(C)]
+struct OsVersionInfoW {
+    dw_os_version_info_size: u32,
+    dw_major_version: u32,
+    dw_minor_version: u32,
+    dw_build_number: u32,
+    dw_platform_id: u32,
+    sz_csd_version: [u16; 128],
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLogicalProcessorInformation(buf: *mut u8, size: *mut u32) -> i32;
+    fn GetNativeSystemInfo(info: *mut SystemInfo);
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
+}
+
+/// 프로세서 아키텍처 코드 (PROCESSOR_ARCHITECTURE_*)
+fn arch_code() -> Option<u16> {
+    unsafe {
+        let mut si: SystemInfo = std::mem::zeroed();
+        GetNativeSystemInfo(&mut si);
+        if si.w_processor_architecture != 0xFFFF {
+            Some(si.w_processor_architecture)
+        } else {
+            None
+        }
+    }
+}
+
+/// (물리 코어, 논리 스레드) — 각각 실패 시 None(확인 불가).
+pub fn cpu_topology() -> (Option<usize>, Option<usize>) {
+    let threads = unsafe {
+        let mut si: SystemInfo = std::mem::zeroed();
+        GetNativeSystemInfo(&mut si);
+        if si.dw_number_of_processors > 0 {
+            Some(si.dw_number_of_processors as usize)
+        } else {
+            None
+        }
+    };
+    let cores = unsafe {
+        // 크기 조회 → 버퍼 확보 → 재호출 (NULL 조회는 구현 의존이라 작은 버퍼로 먼저)
+        let mut probe = [0u8; 64];
+        let mut size: u32 = probe.len() as u32;
+        if GetLogicalProcessorInformation(probe.as_mut_ptr(), &mut size) != 0 && size == 0 {
+            return (None, threads);
+        }
+        if size as usize > 64 * 1024 * 1024 {
+            return (None, threads); // 이상치 방어
+        }
+        let mut buf = vec![0u8; size as usize];
+        let mut size2 = size;
+        if GetLogicalProcessorInformation(buf.as_mut_ptr(), &mut size2) == 0 {
+            return (None, threads);
+        }
+        let stride = std::mem::size_of::<LpiEntry>();
+        if stride == 0 || (size2 as usize) < stride {
+            return (None, threads);
+        }
+        let count = size2 as usize / stride;
+        let ptr = buf.as_ptr() as *const LpiEntry;
+        let mut cores = 0usize;
+        for i in 0..count {
+            let e = &*ptr.add(i);
+            if e.relationship == 0 {
+                cores += 1; // RelationProcessorCore
+            }
+        }
+        if cores > 0 {
+            Some(cores)
+        } else {
+            None
+        }
+    };
+    (cores, threads)
+}
+
+/// ("Windows x64 · build 26100", x64 여부) — 실패 시 None.
+pub fn os_info() -> Option<(String, bool)> {
+    unsafe {
+        let mut v: OsVersionInfoW = std::mem::zeroed();
+        v.dw_os_version_info_size = std::mem::size_of::<OsVersionInfoW>() as u32;
+        if RtlGetVersion(&mut v) != 0 || v.dw_platform_id != 2 {
+            return None; // 2 = VER_PLATFORM_WIN32_NT
+        }
+        let x64 = matches!(arch_code(), Some(9)); // PROCESSOR_ARCHITECTURE_AMD64
+        let arch = match arch_code() {
+            Some(9) => "x64",
+            Some(12) => "Arm64",
+            Some(0) => "x86",
+            _ => "아키텍처 확인 불가",
+        };
+        Some((
+            format!("Windows {arch} · NT {}.{} · build {}", v.dw_major_version, v.dw_minor_version, v.dw_build_number),
+            x64,
+        ))
+    }
+}

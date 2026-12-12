@@ -1,0 +1,18 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "models/Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt",
+      "gpu": "0",
+      "max-context": 262144,
+      "kv": "nvfp4",
+      "vision": "dynamic",
+      "ple-io": "direct"
+    }
+  ],
+  "engine": {},
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  }
+}

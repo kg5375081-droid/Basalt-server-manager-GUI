@@ -1,13 +1,12 @@
 // Basalt 서버 로직: 경로/설정/시작/중지/상태/의존성 (Tkinter판 basalt_gui.py 이식)
 use crate::win;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::env;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::io::Read;
+
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,21 +15,6 @@ use std::time::Duration;
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const DETACHED_PROCESS: u32 = 0x0000_0008;
 pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-
-pub const KILL_PY: &str = concat!(
-    "Get-CimInstance Win32_Process | Where-Object { ",
-    "($_.Name -like 'python*' -and ($_.CommandLine -like '*serve.server*')) -or ",
-    "($_.Name -like 'basalt*' -and $_.Name -notlike 'basalt_gui*') -or ",
-    "($_.Name -eq 'cmd.exe' -and (($_.CommandLine -like '*basalt.exe serve*') -or ($_.CommandLine -like '*Basalt*.bat*'))) ",
-    "} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-);
-
-pub const KILL_LEFT: &str = concat!(
-    "(Get-CimInstance Win32_Process | Where-Object { ",
-    "($_.Name -like 'python*' -and ($_.CommandLine -like '*serve.server*')) -or ($_.Name -like 'basalt*' -and $_.Name -notlike 'basalt_gui*') -or ",
-    "($_.Name -eq 'cmd.exe' -and (($_.CommandLine -like '*basalt.exe serve*') -or ($_.CommandLine -like '*Basalt*.bat*'))) ",
-    "}).Count"
-);
 
 pub fn run_hidden<A: AsRef<OsStr>, I: IntoIterator<Item = A>>(
     prog: &str,
@@ -136,6 +120,9 @@ pub fn save_settings(v: &Value) {
 
 pub fn save_setting(key: &str, val: &str) {
     let mut s = load_settings();
+    if s.get(key).and_then(Value::as_str) == Some(val) {
+        return;
+    }
     if let Some(o) = s.as_object_mut() {
         o.insert(key.to_string(), json!(val));
     }
@@ -189,15 +176,15 @@ pub fn fmt_uptime(secs: f64) -> String {
 
 // ---------------- HTTP/상태 ----------------
 pub fn http_get(host: &str, port: u16, path: &str) -> Option<String> {
-    let ip: Ipv4Addr = if host == "localhost" {
-        Ipv4Addr::LOCALHOST
-    } else {
-        host.parse().ok()?
+    let ip: Ipv4Addr = match host.trim() {
+        "localhost" | "0.0.0.0" => Ipv4Addr::LOCALHOST,
+        other => other.parse().ok()?,
     };
     let addr = SocketAddr::new(IpAddr::V4(ip), port);
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).ok()?;
     s.set_read_timeout(Some(Duration::from_millis(1500))).ok()?;
-    s.set_write_timeout(Some(Duration::from_millis(1500))).ok()?;
+    s.set_write_timeout(Some(Duration::from_millis(1500)))
+        .ok()?;
     let req = format!(
         "GET {} HTTP/1.0\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
         path, host, port
@@ -216,11 +203,15 @@ pub fn poll_status(host: &str, port: u16) -> Option<Value> {
     if d.get("service").and_then(Value::as_str) != Some("basalt") {
         return None;
     }
-    if let Some(pid) = win::listener_pid(port) {
-        if let Some(age) = win::proc_age_secs(pid) {
-            d["uptime_secs"] = json!(age);
-        }
-    }
+    d["uptime_secs"] = d
+        .get("uptime_s")
+        .cloned()
+        .or_else(|| {
+            win::listener_pid(port)
+                .and_then(win::proc_age_secs)
+                .map(|v| json!(v))
+        })
+        .unwrap_or(Value::Null);
     Some(d)
 }
 
@@ -236,89 +227,93 @@ pub struct ModelRow {
 }
 
 pub fn load_config(paths: &Paths) -> (Value, Option<String>) {
-    let mut note = None;
-    let cfg = match fs::read_to_string(&paths.config) {
-        Ok(t) => serde_json::from_str(&t).unwrap_or_else(|e| {
-            note = Some(format!("basalt_config.json을 읽을 수 없어요: {e}"));
-            json!({"version": 2, "models": [], "engine": {}, "server": {}})
-        }),
-        Err(_) => {
-            note = Some(format!(
-                "{} 이(가) 없어요. 기본값으로 시작하며, 서버가 한 번이라도 실행된 폴더라면 이 파일을 확인해주세요.",
-                paths.config.display()
-            ));
-            json!({"version": 2, "models": [], "engine": {}, "server": {}})
-        }
-    };
-    (cfg, note)
+    let empty = json!({"version":2, "models":[], "engine":{}, "server":{}});
+    match fs::read_to_string(&paths.config) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (empty, None),
+        Err(e) => (empty, Some(format!("설정 읽기 실패: {e}"))),
+        Ok(t) => match serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')) {
+            Ok(v)
+                if v.get("version").is_none_or(|n| n == 2)
+                    && ["engine", "server"]
+                        .iter()
+                        .all(|k| v.get(*k).is_none_or(Value::is_object))
+                    && v.get("models").and_then(Value::as_array).is_some_and(|a| {
+                        a.iter()
+                            .all(|m| m["model"].as_str().is_some_and(|p| !p.trim().is_empty()))
+                    }) =>
+            {
+                (v, None)
+            }
+            Ok(_) => (
+                empty,
+                Some("지원하지 않는 설정 구조입니다. v2 설정을 확인하세요.".into()),
+            ),
+            Err(e) => (empty, Some(format!("설정 해석 실패: {e}"))),
+        },
+    }
 }
 
-pub fn build_rows(paths: &Paths, cfg: &Value, old: &[ModelRow]) -> Vec<ModelRow> {
-    let mut files: Vec<String> = fs::read_dir(&paths.models_dir)
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n.to_lowercase().ends_with(".basalt"))
-                .collect()
-        })
-        .unwrap_or_default();
-    files.sort();
-    let mut by_name: HashMap<String, Value> = HashMap::new();
-    if let Some(arr) = cfg.get("models").and_then(Value::as_array) {
-        for e in arr {
-            let b = base_name(e.get("model").and_then(Value::as_str).unwrap_or("")).to_lowercase();
-            by_name.insert(b, e.clone());
+// 설정 순서와 외부 모델 경로를 유지하고, 추가 파일만 뒤에 붙인다.
+pub fn build_rows(paths: &Paths, cfg: &Value) -> Vec<ModelRow> {
+    let mut rows = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |path: String, entry: Option<Value>| {
+        let full = paths.base.join(&path);
+        let key = full
+            .canonicalize()
+            .unwrap_or_else(|_| full.clone())
+            .to_string_lossy()
+            .to_lowercase();
+        if !seen.insert(key) && entry.is_none() {
+            return;
         }
-    }
-    let old_enabled: HashMap<String, bool> =
-        old.iter().map(|r| (r.path.clone(), r.enabled)).collect();
-    let old_alias: HashMap<String, String> =
-        old.iter().map(|r| (r.path.clone(), r.alias.clone())).collect();
-    let mut rows = vec![];
-    for name in files {
-        let path = "models/".to_string() + &name;
-        let entry = by_name.get(&name.to_lowercase()).cloned();
-        let alias = old_alias
-            .get(&path)
-            .cloned()
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                entry
-                    .as_ref()
-                    .and_then(|e| e.get("alias").and_then(Value::as_str).map(String::from))
-            })
+        let alias = entry
+            .as_ref()
+            .and_then(|e| e["alias"].as_str())
+            .map(str::to_owned)
             .unwrap_or_else(|| {
-                name.rsplit_once('.').map(|(a, _)| a.to_string()).unwrap_or(name.clone())
+                full.file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
             });
-        let enabled = match old_enabled.get(&path) {
-            Some(v) => *v,
-            None => entry.is_some(),
-        };
-        let size = fs::metadata(paths.models_dir.join(&name))
-            .map(|m| m.len() as f64 / 1e9)
-            .unwrap_or(0.0);
         let temp = entry
             .as_ref()
             .and_then(|e| e.get("temperature"))
-            .map(|t| match t.as_f64() {
-                Some(f) => {
-                    if (f - f.round()).abs() < 1e-9 {
-                        format!("{}", f as i64)
-                    } else {
-                        format!("{f}")
-                    }
-                }
-                None => t.as_str().unwrap_or("").to_string(),
-            })
+            .map(|t| t.to_string().trim_matches('"').to_owned())
             .unwrap_or_default();
+        let size = full.metadata().map(|m| m.len() as f64 / 1e9).unwrap_or(0.);
         rows.push(ModelRow {
             path,
             alias,
-            enabled,
+            enabled: entry.is_some(),
             entry,
             size,
             temp,
         });
+    };
+    if let Some(entries) = cfg["models"].as_array() {
+        for e in entries {
+            if let Some(p) = e["model"].as_str() {
+                add(p.to_owned(), Some(e.clone()));
+            }
+        }
+    }
+    let mut files: Vec<_> = fs::read_dir(&paths.models_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            e.path().is_file()
+                && e.path()
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("basalt"))
+        })
+        .map(|e| format!("models/{}", e.file_name().to_string_lossy()))
+        .collect();
+    files.sort();
+    for file in files {
+        add(file, None);
     }
     rows
 }
@@ -330,131 +325,184 @@ pub struct Form {
     pub port: String,
     pub ctx: String,
     pub vram: String,
-    pub vision: String,
-    pub req: String,
 }
 
-pub fn save_config(
-    paths: &Paths,
-    cfg: &Value,
-    rows: &[ModelRow],
-    form: &Form,
-) -> Result<(), String> {
+pub fn temperature(text: &str) -> Result<Option<f64>, String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    t.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.)
+        .map(Some)
+        .ok_or_else(|| "온도는 0 이상의 숫자로 입력하세요.".into())
+}
+
+pub fn edited_config(cfg: &Value, rows: &[ModelRow], form: &Form) -> Result<Value, String> {
     let mut cfg = cfg.clone();
-    if let Some(o) = cfg.as_object_mut() {
-        o.remove("_loaded");
-    }
-    let aliases: Vec<String> = rows
-        .iter()
-        .filter(|r| r.enabled)
-        .map(|r| r.alias.trim().to_string())
-        .collect();
-    let mut uniq = aliases.clone();
-    uniq.sort();
-    uniq.dedup();
-    if uniq.len() != aliases.len() {
-        return Err("별칭(alias)이 중복돼요. 서로 다르게 해주세요.".into());
-    }
-    let mut by_base: Vec<(String, Value)> = vec![];
-    for r in rows.iter().filter(|r| r.enabled) {
-        let mut e = r.entry.clone().unwrap_or_else(|| json!({"gpu": "0", "kv": "int8"}));
-        e["model"] = json!(r.path);
-        e["alias"] = json!(r.alias.trim());
-        by_base.push((base_name(&r.path).to_lowercase(), e));
-    }
-    let mut models: Vec<Value> = vec![];
-    let mut used: Vec<String> = vec![];
-    if let Some(arr) = cfg.get("models").and_then(Value::as_array) {
-        for e0 in arr {
-            let b = base_name(e0.get("model").and_then(Value::as_str).unwrap_or("")).to_lowercase();
-            if let Some((_, e)) = by_base.iter().find(|(k, _)| *k == b) {
-                models.push(e.clone());
-                used.push(b);
+    let mut aliases = std::collections::HashSet::new();
+    let mut models = vec![];
+    for row in rows.iter().filter(|r| r.enabled) {
+        let alias = row.alias.trim();
+        if alias.is_empty() || !aliases.insert(alias) {
+            return Err("모델 별칭은 비어 있거나 중복될 수 없습니다.".into());
+        }
+        let mut entry = row
+            .entry
+            .clone()
+            .unwrap_or_else(|| json!({"gpu":"0","kv":"int8"}));
+        entry["model"] = json!(row.path);
+        let default_alias = Path::new(&row.path)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
+        if entry.get("alias").is_some() || row.entry.is_none() || alias != default_alias {
+            entry["alias"] = json!(alias);
+        }
+        match temperature(&row.temp)? {
+            Some(t) if entry["temperature"].as_f64() != Some(t) => entry["temperature"] = json!(t),
+            None => {
+                entry.as_object_mut().unwrap().remove("temperature");
             }
+            _ => {}
         }
-    }
-    for (b, e) in &by_base {
-        if !used.contains(b) {
-            models.push(e.clone());
-        }
+        models.push(entry);
     }
     if models.is_empty() {
-        return Err("모델을 최소 하나 선택해야 해요.".into());
-    }
-    // 온도 적용
-    for r in rows.iter().filter(|r| r.enabled) {
-        let b = base_name(&r.path).to_lowercase();
-        if let Some(m) = models
-            .iter_mut()
-            .find(|m| base_name(m.get("model").and_then(Value::as_str).unwrap_or("")).to_lowercase() == b)
-        {
-            let tv = r.temp.trim();
-            if !tv.is_empty() {
-                let f: f64 = tv
-                    .parse()
-                    .map_err(|_| format!("{}: 온도는 숫자여야 해요 ({tv}).", r.alias))?;
-                m["temperature"] = json!(f);
-            } else if let Some(o) = m.as_object_mut() {
-                o.remove("temperature");
-            }
-        }
+        return Err("모델을 하나 이상 선택하세요.".into());
     }
     cfg["models"] = json!(models);
-    // server/engine
-    let host = if form.host.trim().is_empty() {
-        "127.0.0.1".to_string()
-    } else {
-        form.host.trim().to_string()
-    };
-    let port: u32 = form
+    let port = form
         .port
         .trim()
-        .parse()
-        .map_err(|_| "포트는 1~65535 숫자여야 해요.".to_string())?;
-    if !(1..=65535).contains(&port) {
-        return Err("포트는 1~65535 숫자여야 해요.".into());
+        .parse::<u16>()
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or("포트는 1~65535 사이의 정수여야 합니다.")?;
+    let host = match form.host.trim() {
+        "" => "127.0.0.1",
+        other => other,
+    };
+    if host != "localhost" && host.parse::<Ipv4Addr>().is_err() {
+        return Err("호스트에 IPv4 주소 또는 localhost를 입력하세요.".into());
     }
-    let mc: u64 = form
-        .ctx
-        .trim()
-        .parse()
-        .map_err(|_| "max-context는 숫자여야 해요.".to_string())?;
-    let vr: u64 = form
-        .vram
-        .trim()
-        .parse()
-        .map_err(|_| "vram-reserve-mib는 숫자여야 해요.".to_string())?;
-    cfg["server"]["host"] = json!(host);
-    cfg["server"]["port"] = json!(port);
-    cfg["engine"]["max-context"] = json!(mc);
-    cfg["engine"]["vram-reserve-mib"] = json!(vr);
-    cfg["engine"]["vision"] = json!(form.vision);
-    // 요구 목록 경로 저장
-    let mut s = load_settings();
-    if let Some(o) = s.as_object_mut() {
-        o.insert("requirements".into(), json!(form.req.trim()));
+    if host != "127.0.0.1" || cfg["server"].get("host").is_some() {
+        cfg["server"]["host"] = json!(host);
     }
-    save_settings(&s);
-    // 백업 후 기록
-    let ts = stamp();
+    if port != 8080 || cfg["server"].get("port").is_some() {
+        cfg["server"]["port"] = json!(port);
+    }
+    for (key, text, min) in [
+        ("max-context", &form.ctx, 1),
+        ("vram-reserve-mib", &form.vram, 0),
+    ] {
+        if text.trim().is_empty() {
+            if let Some(o) = cfg.get_mut("engine").and_then(Value::as_object_mut) {
+                o.remove(key);
+            }
+        } else {
+            let n = text
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n >= min)
+                .ok_or_else(|| format!("{key} 값은 {min} 이상의 정수여야 합니다."))?;
+            cfg["engine"][key] = json!(n);
+        }
+    }
+    Ok(cfg)
+}
+
+// 읽기 오류나 외부 변경이 있으면 원본을 건드리지 않는다.
+pub fn save_config(paths: &Paths, original: &Value, updated: &Value) -> Result<bool, String> {
+    let (disk, err) = load_config(paths);
+    if let Some(e) = err {
+        return Err(e);
+    }
+    if disk != *original {
+        return Err("다른 곳에서 설정이 바뀌었습니다. GUI를 다시 열어 확인하세요.".into());
+    }
+    if disk == *updated {
+        return Ok(false);
+    }
+    let text = serde_json::to_string_pretty(updated).map_err(|e| e.to_string())? + "\n";
     if paths.config.exists() {
-        let _ = fs::copy(&paths.config, format!("{}.bak-gui-{}", paths.config.display(), ts));
+        let backup = paths.base.join(format!(
+            "basalt_config.json.bak-gui-{}-{}",
+            stamp(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        fs::copy(&paths.config, backup).map_err(|e| format!("백업 실패: {e}"))?;
     }
-    let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    fs::write(&paths.config, text + "\n").map_err(|e| format!("설정 쓰기 실패: {e}"))?;
-    Ok(())
+    let tmp = paths
+        .base
+        .join(format!(".basalt_config.{}.tmp", std::process::id()));
+    let mut f = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+    let result = f.write_all(text.as_bytes()).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = result.and_then(|_| fs::rename(&tmp, &paths.config)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("설정 저장 실패: {e}"));
+    }
+    Ok(true)
+}
+
+/// 디스크의 설정 파일이 "파손" 상태인지 (실존하는데 JSON으로 파싱 안 됨).
+/// 없는 파일/읽기 실패는 파손으로 보지 않는다 (권한 문제 등은 다른 경로가 보고한다).
+pub fn is_corrupted(paths: &Paths) -> bool {
+    match fs::read_to_string(&paths.config) {
+        Ok(t) => serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).is_err(),
+        Err(_) => false,
+    }
+}
+
+/// 파손된 설정 파일의 긴급 복귀: 망가진 파일을 `basalt_config.json.broken-<stamp>`로
+/// 남긴 뒤(삭제 없음) 주어진 내용을 원자적으로 쓴다. save_config와 달리 원본 비교를
+/// 요구하지 않는다 — 파손 상태에서는 load_config가 실패해 save_config가 원천적으로
+/// 거절되기 때문이다. 사용자 확인 모달을 거친 뒤에만 호출한다.
+/// 남긴 파일명을 돌려준다 (파일이 없었으면 빈 문자열).
+pub fn recover_corrupted(paths: &Paths, content: &Value) -> Result<String, String> {
+    if !is_corrupted(paths) {
+        return Err("설정 파일이 파손된 상태가 아니에요 — 긴급 복구는 읽을 수 없는 파일에만 씁니다.".into());
+    }
+    let text = serde_json::to_string_pretty(content).map_err(|e| e.to_string())? + "\n";
+    let mut kept = String::new();
+    if paths.config.exists() {
+        kept = format!("basalt_config.json.broken-{}", stamp());
+        fs::copy(&paths.config, paths.base.join(&kept))
+            .map_err(|e| format!("파손 파일 보존 실패: {e}"))?;
+    }
+    let tmp = paths
+        .base
+        .join(format!(".basalt_config.{}.tmp", std::process::id()));
+    {
+        let mut f = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(text.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("복구 내용 쓰기 실패: {e}"))?;
+    }
+    fs::rename(&tmp, &paths.config).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("복구 실패: {e}")
+    })?;
+    Ok(kept)
 }
 
 // ---------------- 시작/중지 ----------------
-/// 서버 시작. 성공 시 로그 파일 경로
-pub fn start_server(paths: &Paths) -> Result<PathBuf, String> {
+/// 서버 시작. 로그 경로와 초기 기동을 확인할 프로세스 핸들
+pub fn start_server(paths: &Paths) -> Result<(PathBuf, std::process::Child), String> {
     if !paths.exe.is_file() {
-        return Err(format!("Basalt 설치를 확인할 수 없어요:\n{}", paths.base.display()));
+        return Err(format!(
+            "Basalt 설치를 확인할 수 없어요:\n{}",
+            paths.base.display()
+        ));
     }
     fs::create_dir_all(&paths.logs_dir).map_err(|e| e.to_string())?;
-    let log_path = paths
-        .logs_dir
-        .join(format!("gui-{}.stdout.log", stamp()));
+    let log_path = paths.logs_dir.join(format!("gui-{}.stdout.log", stamp()));
     let file = fs::File::create(&log_path).map_err(|e| format!("로그 생성 실패: {e}"))?;
     let cache = paths.base.join("cache");
     let pythonw = paths
@@ -498,26 +546,45 @@ pub fn start_server(paths: &Paths) -> Result<PathBuf, String> {
     c.stdout(Stdio::from(file.try_clone().map_err(|e| e.to_string())?));
     c.stderr(Stdio::from(file));
     match c.spawn() {
-        Ok(_) => Ok(log_path),
+        Ok(child) => Ok((log_path, child)),
         Err(e) => Err(format!("시작 실패: {e}")),
     }
 }
 
-pub fn stop_server() {
-    // basalt.exe뿐 아니라 basalt-vision.exe 등 basalt* 전부와 serve.server 파이썬을
-    // 자식 트리째 제거하고, 남은 개수가 0이 될 때까지 반복 (cmd 창 유령 방지).
-    for attempt in 0..10 {
-        let _ = run_hidden("taskkill", &["/F", "/IM", "basalt.exe", "/T"]);
-        let _ = run_hidden("powershell.exe", &["-NoProfile", "-Command", KILL_PY]);
-        let left = run_hidden("powershell.exe", &["-NoProfile", "-Command", KILL_LEFT]);
-        let n: i32 = left
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(0))
-            .unwrap_or(0);
-        if n <= 0 || attempt == 9 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(600));
+// 응답한 로컬 포트와 설정 파일이 모두 일치하는 서버만 대상으로 한다.
+pub fn stop_server(paths: &Paths, host: &str, port: u16) -> Result<(), String> {
+    let pid = win::listener_pid(port).ok_or("해당 포트에서 서버를 찾지 못했습니다.")?;
+    if poll_status(host, port).is_none() {
+        return Err("Basalt 응답을 확인할 수 없어 중지를 취소했습니다.".into());
     }
+    let check = r#"$p=Get-CimInstance Win32_Process -Filter "ProcessId=$env:BASALT_GUI_PID"
+    if ($null -eq $p -or $p.Name -notin 'python.exe','pythonw.exe','basalt.exe') {exit 1}
+    $line=$p.CommandLine.Replace('/','\')
+    $cfg=[regex]::Escape($env:BASALT_GUI_CONFIG.Replace('/','\'))
+    if ($line -notmatch '(?:^|\s)(?:serve\.server|serve)(?:\s|$)' -or $line -notmatch ('(?:^|\s)--config(?:\s+|=)"?'+$cfg+'"?(?:\s|$)')) {exit 1}
+    exit 0"#;
+    let ok = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", check])
+        .env("BASALT_GUI_PID", pid.to_string())
+        .env("BASALT_GUI_CONFIG", &paths.config)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok || win::listener_pid(port) != Some(pid) {
+        return Err("이 설치 경로의 서버인지 확인되지 않아 중지를 취소했습니다.".into());
+    }
+    let result = run_hidden("taskkill.exe", ["/PID", &pid.to_string(), "/T", "/F"])
+        .map_err(|e| e.to_string())?;
+    if !result.status.success() {
+        return Err("서버 중지에 실패했습니다.".into());
+    }
+    for _ in 0..30 {
+        if win::listener_pid(port).is_none() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err("서버 포트가 아직 사용 중입니다.".into())
 }
 
 pub fn open_in_explorer(dir: &Path) {
@@ -528,70 +595,6 @@ pub fn open_in_explorer(dir: &Path) {
 }
 
 // ---------------- 의존성 ----------------
-pub fn norm_pkg(n: &str) -> String {
-    n.trim().to_lowercase().replace('_', "-")
-}
-
-pub fn parse_requirements(path: &Path) -> Result<Vec<(String, String)>, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("{}", e))?;
-    let mut out = vec![];
-    for ln in text.lines() {
-        let mut t = ln.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        if let Some((a, _)) = t.split_once('#') {
-            t = a.trim();
-        }
-        let mut done = false;
-        for sep in ["===", "==", ">=", "<=", "~=", ">", "<"] {
-            if let Some(i) = t.find(sep) {
-                out.push((
-                    norm_pkg(&t[..i]),
-                    t[i + sep.len()..].trim().to_string(),
-                ));
-                done = true;
-                break;
-            }
-        }
-        if !done {
-            out.push((norm_pkg(t), String::new()));
-        }
-    }
-    Ok(out)
-}
-
-const VER_SCRIPT: &str = "import importlib.metadata as m, json, sys\nout={}\nfor n in sys.argv[1:]:\n    try: out[n]=m.version(n)\n    except Exception: pass\nprint(json.dumps(out))";
-
-pub fn installed_versions(venv_py: &Path, names: &[String]) -> HashMap<String, String> {
-    let mut args: Vec<OsString> = vec![OsString::from("-c"), OsString::from(VER_SCRIPT)];
-    for n in names {
-        args.push(OsString::from(n));
-    }
-    let o = match run_hidden(&venv_py.to_string_lossy(), args) {
-        Ok(o) => o,
-        Err(_) => return HashMap::new(),
-    };
-    let text = String::from_utf8_lossy(&o.stdout).into_owned();
-    let last = text.lines().rev().find(|l| l.trim_start().starts_with('{'));
-    match last.and_then(|l| serde_json::from_str::<Value>(l.trim()).ok()) {
-        Some(v) => v
-            .as_object()
-            .map(|m| {
-                m.iter()
-                    .map(|(k, val)| {
-                        (
-                            k.clone(),
-                            val.as_str().unwrap_or("").to_string(),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-        None => HashMap::new(),
-    }
-}
-
 pub fn req_file_of(form_req: &str, paths: &Paths) -> PathBuf {
     let v = form_req.trim();
     if v.is_empty() {
@@ -610,81 +613,71 @@ pub struct DepScan {
     pub lines: Vec<String>,
 }
 
+// pip과 같은 버전 비교 규칙을 적용한다. 검사만 하며 설치하거나 네트워크에 접근하지 않는다.
+const CHECK_REQUIREMENTS: &str = r#"
+import importlib.metadata as packages
+import json, pathlib, sys
+try:
+    from packaging.requirements import Requirement
+except ImportError:
+    from pip._vendor.packaging.requirements import Requirement
+
+lines = []
+ok = 0
+for line in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8-sig").splitlines():
+    text = line.partition('#')[0].strip()
+    if not text:
+        continue
+    try:
+        req = Requirement(text)
+        if req.marker and not req.marker.evaluate():
+            continue
+        if req.url:
+            raise ValueError()
+        version = packages.version(req.name)
+        if req.specifier and version not in req.specifier:
+            lines.append(f"⚠ {req.name} {version} (required {req.specifier})")
+        else:
+            ok += 1
+            lines.append(f"✔ {req.name} {version}")
+    except packages.PackageNotFoundError:
+        lines.append(f"✘ {req.name} missing")
+    except ValueError:
+        lines.append(f"⚠ {text} (unsupported)")
+print(json.dumps([ok,lines]))
+"#;
+
 pub fn scan_deps(reqf: &Path, venv_py: &Path) -> DepScan {
-    let reqs = match parse_requirements(reqf) {
-        Ok(r) => r,
-        Err(e) => {
-            return DepScan {
-                summary: format!("요구 목록을 읽을 수 없어요: {e}"),
-                lines: vec![],
-            }
-        }
-    };
-    if reqs.is_empty() {
-        return DepScan {
-        summary: format!("요구 목록이 비어 있어요: {}", reqf.display()),
+    let failure = |summary: &str| DepScan {
+        summary: summary.into(),
         lines: vec![],
     };
+    if !reqf.is_file() {
+        return failure("패키지 목록 파일을 찾지 못했습니다.");
     }
-    let mut names: Vec<String> = reqs.iter().map(|(n, _)| norm_pkg(n)).collect();
-    names.sort();
-    names.dedup();
-    let inst = installed_versions(venv_py, &names);
-    if inst.is_empty() {
-        return DepScan {
-        summary: format!("venv 패키지 조회 실패: {}", venv_py.display()),
-        lines: vec![],
+    let Ok(out) = Command::new(venv_py)
+        .args(["-B", "-c", CHECK_REQUIREMENTS])
+        .arg(reqf)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return failure("가상환경의 Python을 실행할 수 없습니다.");
     };
+    let Ok((ok, mut lines)) = serde_json::from_slice::<(usize, Vec<String>)>(&out.stdout) else {
+        return failure("패키지 검사 실패 · 파일 형식과 가상환경의 pip를 확인하세요.");
+    };
+    for line in &mut lines {
+        *line = line
+            .replace(" missing", " 미설치")
+            .replace("required ", "필요 ")
+            .replace("unsupported", "확인 불가");
     }
-    let mut ok = 0usize;
-    let mut bad: Vec<String> = vec![];
-    let mut missing: Vec<String> = vec![];
-    for (name, want) in &reqs {
-        let got = inst.get(&norm_pkg(name));
-        match got {
-            None => missing.push(name.clone()),
-            Some(g) if !want.is_empty() && g != want => {
-                bad.push(format!("{name} {g}\u{2260}{want}"))
-            }
-            Some(_) => ok += 1,
-        }
-    }
-    let mut lines: Vec<String> = vec![];
-                let mut pairs: Vec<(&String, &String)> = reqs.iter().map(|(n, w)| (n, w)).collect();
-    pairs.sort_by(|a, b| norm_pkg(a.0).cmp(&norm_pkg(b.0)));
-    pairs.dedup_by_key(|(n, _)| norm_pkg(n));
-    for (name, want) in pairs {
-        match inst.get(&norm_pkg(name)) {
-            None => lines.push(format!("\u{2718} {name} 미설치")),
-            Some(g) if !want.is_empty() && g != want => {
-                lines.push(format!("\u{26a0} {name} 설치 {g} \u{2260} 요구 {want}"))
-            }
-            Some(g) if !want.is_empty() => {
-                lines.push(format!("\u{2714} {name} {g} (=요구 {want})"))
-            }
-            Some(g) => lines.push(format!("\u{2714} {name} {g}")),
-        }
-    }
-    DepScan {
-        summary: format!(
-            "{}  |  venv: {}\n정상 {}/{}{}{}",
-            reqf.display(),
-            venv_py.display(),
-            ok,
-            reqs.len(),
-            if bad.is_empty() {
-                String::new()
-            } else {
-                format!("   버전불일치: {}", bad.join(", "))
-            },
-            if missing.is_empty() {
-                "  \u{2714} 전부 설치됨".to_string()
-            } else {
-                format!("   미설치: {}", missing.join(", "))
-            }
-        ),
-        lines,
-    }
+    let summary = if lines.is_empty() {
+        "검사할 패키지가 없습니다.".into()
+    } else {
+        format!("정상 {ok} / {}개", lines.len())
+    };
+    DepScan { summary, lines }
 }
 
 pub fn install_deps(reqf: &Path, paths: &Paths) -> Vec<String> {
@@ -723,8 +716,6 @@ pub fn install_deps(reqf: &Path, paths: &Paths) -> Vec<String> {
 }
 
 // ---------------- v1.1: Hermes 실행 ----------------
-/// D:\Hermes\bin\hermes.exe (또는 후보 경로)를 사용자용 콘솔 창에서 기동.
-/// cmd /K 로 창을 남겨 대화가 가능하게 한다. 실패 시 한국어 에러 문자열.
 /// hermes.exe가 있는 폴더인지 (루트 또는 루트\bin 모두 허용).
 pub fn is_hermes_dir(p: &Path) -> bool {
     p.join("hermes.exe").is_file() || p.join("bin").join("hermes.exe").is_file()
@@ -747,12 +738,19 @@ fn hermes_auto_candidates() -> Vec<PathBuf> {
         }
         let home = envp("USERPROFILE");
         if let Some(h) = home.as_ref() {
-            push(h.join("AppData")
-                .join("Local")
-                .join("hermes")
-                .join("bin")
-                .join("hermes.exe"));
-            push(h.join("hermes-agent").join(".hermes").join("bin").join("hermes.exe"));
+            push(
+                h.join("AppData")
+                    .join("Local")
+                    .join("hermes")
+                    .join("bin")
+                    .join("hermes.exe"),
+            );
+            push(
+                h.join("hermes-agent")
+                    .join(".hermes")
+                    .join("bin")
+                    .join("hermes.exe"),
+            );
             push(h.join(".hermes").join("bin").join("hermes.exe"));
         }
         if let Some(path) = envp("PATH") {
@@ -760,12 +758,10 @@ fn hermes_auto_candidates() -> Vec<PathBuf> {
                 push(d.join("hermes.exe"));
             }
         }
-        for drv in ["C:", "D:", "E:"] {
-            for sub in ["Hermes", "hermes", "Hermes\\bin", "hermes\\bin"] {
-                let base = PathBuf::from(format!("{}\\{}", drv, sub));
-                push(base.join("hermes.exe"));
-                push(base.join("bin").join("hermes.exe"));
-            }
+        for drv in win::mounted_drives() {
+            let base = PathBuf::from(format!("{drv}:\\Hermes"));
+            push(base.join("hermes.exe"));
+            push(base.join("bin").join("hermes.exe"));
         }
     }
     out
@@ -774,31 +770,28 @@ fn hermes_auto_candidates() -> Vec<PathBuf> {
 /// 'Hermes 실행' 버튼 — v1.2: 사용자가 지정한 폴더 우선, 비우면 자동 탐색.
 /// 성공 시 실제 실행한 파일 경로를 돌려 로그에 표시한다.
 pub fn launch_hermes_proc(preferred: &str) -> Result<String, String> {
-    let mut prefs: Vec<PathBuf> = Vec::new();
-    let t = preferred.trim().trim_matches('"').trim_end_matches(['\\', '/']);
-    if !t.is_empty() {
-        let pd = PathBuf::from(t);
-        prefs.push(pd.join("hermes.exe"));
-        prefs.push(pd.join("bin").join("hermes.exe"));
-        if pd
-            .file_name()
-            .map(|n| n.to_string_lossy().eq_ignore_ascii_case("hermes.exe"))
-            .unwrap_or(false)
-        {
-            prefs.push(pd.clone());
-        }
-    }
+    let t = preferred.trim().trim_matches('"');
+    let prefs = if t.is_empty() {
+        hermes_auto_candidates()
+    } else {
+        let p = Path::new(t);
+        vec![p.join("hermes.exe"), p.join("bin").join("hermes.exe")]
+    };
     let mut errs: Vec<String> = Vec::new();
-    for exe in prefs.iter().chain(hermes_auto_candidates().iter()) {
+    for exe in &prefs {
         if !exe.is_file() {
             continue;
         }
-        let mut c = std::process::Command::new("cmd.exe");
-        c.args(["/K", &format!("\"{}\"", exe.display())]);
-        if let Some(dir) = exe.parent().and_then(|p| p.parent()) {
-            c.current_dir(dir);
+        let mut c = Command::new(exe);
+        c.creation_flags(0x00000010); // CREATE_NEW_CONSOLE
+        if let Some(dir) = exe.parent() {
+            let cwd = if dir.ends_with("bin") {
+                dir.parent().unwrap_or(dir)
+            } else {
+                dir
+            };
+            c.current_dir(cwd);
         }
-        // 콘솔 창이 보여야 하는 기동이므로 CREATE_NO_WINDOW를 쓰지 않는다.
         match c.spawn() {
             Ok(_) => return Ok(exe.display().to_string()),
             Err(e) => errs.push(format!("{}: {e}", exe.display())),
@@ -809,4 +802,74 @@ pub fn launch_hermes_proc(preferred: &str) -> Result<String, String> {
     } else {
         Err(format!("Hermes 실행 실패:\n{}", errs.join("\n")))
     }
+}
+
+// ============ v1.2: 개인 프리셋/내보내기 전용 앱 데이터 폴더 ============
+/// 실설정(settings.json)과 분리된 별도 파일만 이 폴더에 쓴다.
+pub fn personal_dir() -> PathBuf {
+    settings_path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+// ============ v1.2 백업 복원 (사용자 선택) ============
+
+/// 백업 목록 — basalt_config.json.bak-gui-* 를 최신순으로.
+pub fn list_backups(paths: &Paths) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(&paths.base) else {
+        return Vec::new();
+    };
+    let mut v: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("basalt_config.json.bak-gui-"))
+        })
+        .collect();
+    v.sort();
+    v.reverse();
+    v
+}
+
+/// 고른 백업으로 복원. 규칙: (1) 디스크가 화면의 현재 설정과 다르면 거부(외부 변경 가드),
+/// (2) 복원 전에 지금 설정도 백업으로 남김, (3) tmp→rename 원자적 교체, (4) 백업 내용도 v2 구조 검증.
+pub fn restore_backup(paths: &Paths, current: &Value, backup: &Path) -> Result<(), String> {
+    let (disk, err) = load_config(paths);
+    if let Some(e) = err {
+        return Err(e);
+    }
+    if disk != *current {
+        return Err("다른 곳에서 설정이 바뀌었습니다. '새로고침' 후 다시 시도해주세요.".into());
+    }
+    let text = fs::read_to_string(backup).map_err(|e| format!("백업 읽기 실패: {e}"))?;
+    let parsed: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("백업이 손상되었습니다: {e}"))?;
+    if parsed.get("version").is_none_or(|n| n != 2)
+        || !["engine", "server"]
+            .iter()
+            .all(|k| parsed.get(*k).is_none_or(Value::is_object))
+        || !parsed
+            .get("models")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().all(|m| m["model"].as_str().is_some_and(|p| !p.trim().is_empty())))
+    {
+        return Err("백업이 지원하는 설정 구조(v2)가 아니에요.".into());
+    }
+    if paths.config.exists() {
+        let bak = paths
+            .base
+            .join(format!("basalt_config.json.bak-gui-{}-pre-restore", stamp()));
+        let _ = fs::copy(&paths.config, &bak);
+    }
+    let tmp = paths.base.join(format!(".basalt_config.{}.tmp", std::process::id()));
+    let body = serde_json::to_string_pretty(&parsed).map_err(|e| e.to_string())?;
+    fs::write(&tmp, body.as_bytes()).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &paths.config).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("복원 실패: {e}")
+    })?;
+    Ok(())
 }

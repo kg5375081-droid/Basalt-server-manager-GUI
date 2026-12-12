@@ -1,0 +1,16 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "models/Qwen4-35B-A3B-Heretic-v3-KO-Gate-Q8_0-revive.basalt",
+      "gpu": "0",
+      "max-context": 8192,
+      "kv": "int8"
+    }
+  ],
+  "engine": {},
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  }
+}

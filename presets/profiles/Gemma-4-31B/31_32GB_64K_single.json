@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "models/Gemma-4-31B-it-NVFP4-F8.basalt",
+      "gpu": "0",
+      "max-context": 65536,
+      "kv": "fp16",
+      "vision": "dynamic"
+    }
+  ],
+  "engine": {},
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  }
+}

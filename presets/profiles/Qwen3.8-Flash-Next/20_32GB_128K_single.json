@@ -1,0 +1,18 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "models/Qwen3.8-FN-NVFP4-DQ6_K.basalt",
+      "gpu": "0",
+      "max-context": 131072,
+      "kv": "int8",
+      "resident-experts": true,
+      "expert-cache": "auto"
+    }
+  ],
+  "engine": {},
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  }
+}
