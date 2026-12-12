@@ -2014,11 +2014,13 @@ fn multiline(text: &str, size: f32, color: u32, bold: bool) -> AnyElement {
         .into_any_element()
 }
 
-fn card_body(title: String, width: Pixels, children: Vec<AnyElement>) -> AnyElement {
+/// 카드 외곽 — 폭 인자 없음(C5): 절대폭은 gpui 렌더 배율 흔들림에 깨지므로
+/// 호출자가 부모 실측 채움 전략을 지정한다.
+/// 열(세로) 컨텍스트: `.w_full().max_w(px(1440.))` / 행(가로) 컨텍스트: `.flex_1().min_w_0()`.
+fn card_body(title: String, children: Vec<AnyElement>) -> Div {
     div()
         .flex()
         .flex_col()
-        .w(width)
         .min_w_0()
         .flex_shrink_0()
         .overflow_hidden()
@@ -2037,7 +2039,6 @@ fn card_body(title: String, width: Pixels, children: Vec<AnyElement>) -> AnyElem
                 .child(title),
         )
         .children(children)
-        .into_any_element()
 }
 
 fn lb(t: &str) -> AnyElement {
@@ -2640,26 +2641,25 @@ impl Render for Dash {
         if self.focus_try == 2 && self.focus.is_none() && self.modal.is_none() {
             window.focus(&self.root_focus);
         }
-        // gpui 0.2.2(Windows)는 viewport_size()를 스케일 미적용 물리 px로 반환한다
-        // (v1.2.1 스모크 프로브 실측: 물리 1600 창에서 vpw=1585.6, scale_factor()=1.25).
-        // 렌더는 모든 레이아웃 px에 스케일을 곁으므로 뷰포트 폭을 같은 실측 스케일로
-        // 나눠야 카드 폭·narrow 임계값이 실제 드로어블 논리 폭과 일치한다.
-        // gpui 버전은 기준선 고정(0.2.2)이므로 앱 측 변환만 사용. DPI 하드코딩 없음.
+        // [vw는 narrow 휴리스틱 전용 — 레이아웃 폭 사용 금지]
+        // gpui 0.2.2(Windows)는 viewport_size()를 DPI와 무관하게 물리 px로 반환하고,
+        // 렌더 배율은 최대화/복원/DPI 이벤트 직후 창 배율(여기 1.25)과 1.0 사이에서
+        // 흔들린다(C5 실측: 복원 직후 콘텐츠가 폭의 80%=1/1.25만 채우고 우측·하단이
+        // 미도색 흰 띠, 리사이즈하면 정상 이식으로 self-heal).
+        // 따라서 vw에서 파생된 어떤 레이아웃 절대폭도 렌더 배율 상태에 따라 깨진다 —
+        // 미보정은 ×배율 초과 넘침(v1.2.0), ÷배율 보정은 렌더 1.0 상태에서 흰 띠(v1.2.1).
+        // 정답은 계산이 아니라 절대폭 의존 제거: 루트는 size_full(), 카드는 부모
+        // 실측 채움(w_full/flex_1 + max_w 상한)을 쓴다. vw 잔존은 드로어 자동접힘
+        // 판단뿐이며 틀려도 접힘 판단만 어긋나고 넘침/흰 띠는 발생하지 않는다.
         let scale = window.scale_factor();
         let vw = if scale > 0.0 {
             px(f32::from(window.viewport_size().width) / scale)
         } else {
             window.viewport_size().width
         };
-        let vh = if scale > 0.0 {
-            px(f32::from(window.viewport_size().height) / scale)
-        } else {
-            window.viewport_size().height
-        };
         let narrow = vw < px(1110.);
         let compact = self.compact_nav || narrow;
         let nav_w = if compact { 68. } else { 166. };
-        let card_w = (vw - px(32. + nav_w)).min(px(1440.));
         let rows = &self.rows;
         let modal = self.modal.clone();
         let vision = cfg_get_path(&self.cfg, "engine.vision");
@@ -2692,7 +2692,8 @@ impl Render for Dash {
             uptime_txt,
         );
         let header = div()
-            .w(card_w)
+            .w_full()
+            .max_w(px(1440.))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -2713,7 +2714,7 @@ impl Render for Dash {
                     .bg(col(PURPLE, 0.18))
                     .text_color(col(PURPLE, 1.0))
                     .rounded(px(6.0))
-                    .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                    .child("v1.2.1a"),
             )
             .child(status_dot(up))
             .child(
@@ -3005,7 +3006,8 @@ impl Render for Dash {
         let mut ctl_children = vec![];
         ctl_children.push(
             div()
-                .w(card_w)
+                .w_full()
+                .max_w(px(1440.))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -3207,7 +3209,6 @@ impl Render for Dash {
                     .into_any_element(),
                 multiline(&self.deps_msg, 11.5, TEXT_SUB, false),
                 {
-                    let dw = (card_w - px(56.0)) / 2.0;
                     let dl = self.deps_lines.clone();
                     let cell = |s: &String| {
                         let c = if s.starts_with('\u{2714}') {
@@ -3218,7 +3219,8 @@ impl Render for Dash {
                             RED
                         };
                         div()
-                            .w(dw)
+                            .w_full()
+                            .min_w_0()
                             .flex_shrink_0()
                             .child(
                                 div()
@@ -3229,7 +3231,7 @@ impl Render for Dash {
                             .into_any_element()
                     };
                     let col_of = |idx: Vec<usize>| -> AnyElement {
-                        let mut col = div().flex().flex_col().gap_px().flex_shrink_0();
+                        let mut col = div().flex().flex_col().gap_px().flex_1().min_w_0();
                         for i in idx {
                             col = col.child(cell(&dl[i]));
                         }
@@ -3240,6 +3242,7 @@ impl Render for Dash {
                     div()
                         .flex()
                         .gap_2()
+                        .w_full()
                         .flex_shrink_0()
                         .child(col_of(left))
                         .when(!right.is_empty(), |d| d.child(col_of(right)))
@@ -4044,21 +4047,22 @@ impl Render for Dash {
         }
         let mut options = cfg_children;
         options.extend(adv_inner);
-        let panel_w = (card_w - px(8.)) / 2.;
         let info = div()
             .flex()
             .gap_2()
+            .w_full()
+            .max_w(px(1440.))
             .flex_shrink_0()
-            .child(card_body(
-                "시스템 자원 및 처리 속도".into(),
-                panel_w,
-                res_children,
-            ))
-            .child(card_body(
-                format!("서버 로그  ·  {total}줄"),
-                panel_w,
-                log_children,
-            ));
+            .child(
+                card_body("시스템 자원 및 처리 속도".into(), res_children)
+                    .flex_1()
+                    .min_w_0(),
+            )
+            .child(
+                card_body(format!("서버 로그  ·  {total}줄"), log_children)
+                    .flex_1()
+                    .min_w_0(),
+            );
         // v1.2 프리셋 카드 (접이식 — '프리셋' 버튼으로 열기)
         let preset_children: Vec<AnyElement> = if !self.preset_open {
             Vec::new()
@@ -5090,47 +5094,60 @@ impl Render for Dash {
             .child(header)
             .children(ctl_children)
             .when(self.tools_open, |d| {
-                d.child(card_body(
-                    "경로 및 패키지".into(),
-                    card_w,
-                    tools.into_iter().chain(dep_children).collect(),
-                ))
+                d.child(
+                    card_body(
+                        "경로 및 패키지".into(),
+                        tools.into_iter().chain(dep_children).collect(),
+                    )
+                    .w_full()
+                    .max_w(px(1440.)),
+                )
             })
             .when(self.preset_open, |d| {
-                d.child(card_body(
-                    "프리셋  ·  기본 및 개인 설정".into(),
-                    card_w,
-                    preset_children,
-                ))
+                d.child(
+                    card_body(
+                        "프리셋  ·  기본 및 개인 설정".into(),
+                        preset_children,
+                    )
+                    .w_full()
+                    .max_w(px(1440.)),
+                )
             })
             .when(self.hw_open, |d| {
-                d.child(card_body(
-                    "하드웨어 사양 및 추천".into(),
-                    card_w,
-                    hw_children,
-                ))
+                d.child(
+                    card_body("하드웨어 사양 및 추천".into(), hw_children)
+                        .w_full()
+                        .max_w(px(1440.)),
+                )
             })
             .when(self.bench_open, |d| {
-                d.child(card_body(
-                    "벤치마크 · 최적화 · 복구".into(),
-                    card_w,
-                    bench_children,
-                ))
+                d.child(
+                    card_body("벤치마크 · 최적화 · 복구".into(), bench_children)
+                        .w_full()
+                        .max_w(px(1440.)),
+                )
             })
-            .child(card_body(
-                format!("모델  ·  {selected} / {} 선택", rows.len()),
-                card_w,
-                model_children,
-            ))
-            .child(card_body("서버 설정".into(), card_w, options))
+            .child(
+                card_body(
+                    format!("모델  ·  {selected} / {} 선택", rows.len()),
+                    model_children,
+                )
+                .w_full()
+                .max_w(px(1440.)),
+            )
+            .child(
+                card_body("서버 설정".into(), options)
+                    .w_full()
+                    .max_w(px(1440.)),
+            )
             .child(info);
 
-        // 루트를 뷰포트가 아니라 실측 논리 크기로 고정: 위 스케일 변환 노트 참조.
-        // size_full()을 쓰면 스케일 미적용(과대) 뷰포트로 트리가 확장되어 우측이 넘친다.
+        // 루트 = size_full(): 뷰포트-상대라 gpui 렌더 배율이 흔들려도(1.0↔창 배율)
+        // 항상 창을 정확히 채운다. vw/vh 파생 절대폭은 결함의 뿌리였고
+        // (미보정=넘침 v1.2.0, ÷scale 보정=흰 띠 v1.2.1) — 절대 되돌리지 말 것.
         div()
             .relative()
-            .w(vw)
-            .h(vh)
+            .size_full()
             .bg(col(BG, 1.0))
             .text_color(col(TEXT, 1.0))
             // 모달과 본문에 공통으로 키보드 이벤트를 전달한다.
@@ -5163,10 +5180,7 @@ fn main() {
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from(concat!(
-                        "Basalt 서버 관리자 v",
-                        env!("CARGO_PKG_VERSION")
-                    ))),
+                    title: Some(SharedString::from("Basalt 서버 관리자 v1.2.1a")),
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(980.0), px(680.0))),
