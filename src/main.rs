@@ -2297,19 +2297,37 @@ fn btn_s(
 #[cfg(windows)]
 mod win_max {
     //! 시작 시 1회 자체 최대화. gpui 0.2.2 는 maximize 공개 API 가 없어
-    //! 타이틀로 hwnd 를 찾아 SW_MAXIMIZE 를 보낸다(타이틀바 최대화 버튼과 동일 경로라
+    //! hwnd 를 찾아 SW_MAXIMIZE 를 보낸다(타이틀바 최대화 버튼과 동일 경로라
     //! PMv2/DPI 처리도 gpui 윈도우 프로시저를 그대로 지난다).
+    //! 단 FindWindowW 는 이 환경에서 이유없이 실패하므로(12-12 실측) 자기 PID 의
+    //! 최상위 가시창을 EnumWindows 로 직접 매칭한다.
     #[link(name = "user32")]
     extern "system" {
-        fn FindWindowW(class: *const u16, window: *const u16) -> isize;
+        fn EnumWindows(cb: Option<extern "system" fn(h: isize, l: isize) -> i32>, l: isize) -> i32;
+        fn GetWindowThreadProcessId(h: isize, pid: *mut u32) -> u32;
+        fn IsWindowVisible(h: isize) -> i32;
+        fn GetWindowTextLengthW(h: isize) -> i32;
         fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
     }
-    pub fn maximize_once(title: &str) {
-        let w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    extern "system" fn gather(h: isize, l: isize) -> i32 {
+        let (want_pid, out) = unsafe { &*(l as *const (u32, *mut isize)) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, &mut pid) };
+        if pid == *want_pid && unsafe { IsWindowVisible(h) } != 0
+            && unsafe { GetWindowTextLengthW(h) } > 0
+        {
+            unsafe { **out = h };
+        }
+        1
+    }
+    pub fn maximize_once() {
+        let me = std::process::id();
         for _ in 0..25 {
-            let h = unsafe { FindWindowW(std::ptr::null(), w.as_ptr()) };
-            if h != 0 {
-                unsafe { ShowWindow(h, 3) }; // SW_MAXIMIZE
+            let mut found: isize = 0;
+            let key = (me, &mut found as *mut isize);
+            unsafe { EnumWindows(Some(gather), &key as *const _ as isize) };
+            if found != 0 {
+                unsafe { ShowWindow(found, 3) }; // SW_MAXIMIZE
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -2345,7 +2363,7 @@ fn main() {
         .ok();
         // 창이 뜨면 최대화로 전환(사용자 모니터를 가득 채움; 축소/이동은 자유).
         std::mem::forget(cx.spawn(async move |_cx: &mut AsyncApp| {
-            win_max::maximize_once("Basalt 서버 관리자 v1.1");
+            win_max::maximize_once();
         }));
         // Task 핸들 드롭 취소 방지를 위해 영구 보유 (앱 생명주기 = 루프 생명주기)
         std::mem::forget(cx.spawn(async move |cx: &mut AsyncApp| {
