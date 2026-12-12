@@ -8,7 +8,7 @@ use gpui::prelude::*;
 use gpui::*;
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -193,6 +193,7 @@ enum Field {
     Ctx,
     Vram,
     Req,
+    Hermes,
 }
 
 #[derive(Clone, Copy)]
@@ -206,6 +207,7 @@ enum ConfirmKind {
 enum Modal {
     Confirm { kind: ConfirmKind },
     EditRow { idx: usize, alias_mode: bool, value: String },
+    CfgEdit { path: String, label: String },
     Note { text: String },
 }
 
@@ -216,6 +218,10 @@ pub struct Dash {
     ctx: String,
     vram: String,
     req: String,
+    hermes_path: String,
+    adv_open: bool,
+    pick_rx: Option<Receiver<String>>,
+    pick_pending: bool,
     vision: String,
     focus: Option<Field>,
     blink: bool,
@@ -318,6 +324,14 @@ impl Dash {
                 .map(|v| v.to_string().trim_matches('"').to_string())
                 .unwrap_or_else(|| "4096".into()),
             req,
+            hermes_path: settings
+                .get("hermes")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            adv_open: false,
+            pick_rx: None,
+            pick_pending: false,
             vision: eng
                 .get("vision")
                 .and_then(Value::as_str)
@@ -356,9 +370,9 @@ impl Dash {
             tx,
             shared,
             busy_flag,
-            slot_handles: (0..7).map(|_| cx.focus_handle()).collect(),
-            caret: vec![0; 7],
-            marked: vec![String::new(); 7],
+            slot_handles: (0..8).map(|_| cx.focus_handle()).collect(),
+            caret: vec![0; 8],
+            marked: vec![String::new(); 8],
             edit_buf: String::new(),
         };
         d.scan_deps();
@@ -407,6 +421,7 @@ impl Dash {
             Field::Ctx => &mut self.ctx,
             Field::Vram => &mut self.vram,
             Field::Req => &mut self.req,
+            Field::Hermes => &mut self.hermes_path,
         }
     }
 
@@ -418,6 +433,7 @@ impl Dash {
             3 => &self.ctx,
             4 => &self.vram,
             5 => &self.req,
+            7 => &self.hermes_path,
             _ => &self.edit_buf,
         }
     }
@@ -430,13 +446,14 @@ impl Dash {
             3 => &mut self.ctx,
             4 => &mut self.vram,
             5 => &mut self.req,
+            7 => &mut self.hermes_path,
             _ => &mut self.edit_buf,
         }
     }
 
     fn launch_hermes(&mut self) {
-        match launch_hermes_proc() {
-            Ok(()) => self.push_log("[GUI] Hermes 실행 요청"),
+        match launch_hermes_proc(&self.hermes_path) {
+            Ok(p) => self.push_log(&format!("[GUI] Hermes 실행 요청: {p}")),
             Err(e) => self.modal = Some(Modal::Note { text: e }),
         }
     }
@@ -470,6 +487,21 @@ impl Dash {
             });
             return;
         }
+        let hp = self
+            .hermes_path
+            .trim()
+            .trim_matches('"')
+            .trim_end_matches(['\\', '/'])
+            .to_string();
+        if !hp.is_empty() && !is_hermes_dir(Path::new(&hp)) {
+            self.modal = Some(Modal::Note {
+                text: format!(
+                    "Hermes 폴더가 아니에요:\n{hp}\n\nhermes.exe(또는 bin\\hermes.exe)가 있는 폴더를 지정해주세요.\n비워 두면 자동 탐색을 사용해요."
+                ),
+            });
+            return;
+        }
+        save_setting("hermes", &hp);
         {
             let g = self.shared.lock().unwrap();
             if g.paths.base == pb {
@@ -710,6 +742,17 @@ impl Dash {
     }
 
     fn commit_edit(&mut self) {
+        if let Some(Modal::CfgEdit { path, .. }) = self.modal.clone() {
+            let value = self.edit_buf.trim().to_string();
+            apply_cfg_edit(&mut self.cfg, &path, &value);
+            self.push_log(&format!(
+                "[GUI] {path} = {} — '설정 저장'을 누르면 파일에 반영돼요.",
+                if value.is_empty() { "(제거)" } else { &value }
+            ));
+            self.modal = None;
+            self.marked[SLOT_MODAL].clear();
+            return;
+        }
         if let Some(Modal::EditRow { idx, alias_mode, .. }) = self.modal.clone() {
             let value = self.edit_buf.clone();
             if let Some(r) = self.rows.get_mut(idx) {
@@ -726,6 +769,50 @@ impl Dash {
         self.marked[SLOT_MODAL].clear();
     }
 
+    fn open_cfg_edit(&mut self, path: &str, label: &str, window: &mut Window) {
+        self.edit_buf = cfg_get_path(&self.cfg, path);
+        let caret = utf16len(&self.edit_buf);
+        self.caret[SLOT_MODAL] = caret;
+        self.modal = Some(Modal::CfgEdit {
+            path: path.to_string(),
+            label: label.to_string(),
+        });
+        let h = self.slot_handles[SLOT_MODAL].clone();
+        window.focus(&h);
+    }
+
+    fn toggle_cfg_bool(&mut self, path: &str) {
+        let on = cfg_get_path(&self.cfg, path) == "true";
+        let next = if on { "false" } else { "true" };
+        apply_cfg_edit(&mut self.cfg, path, next);
+        self.push_log(&format!(
+            "[GUI] {path} = {next} — '설정 저장'을 누르면 파일에 반영돼요."
+        ));
+    }
+
+    /// Windows 기본 폴더 선택 대화상자(PowerShell) — 결과 채널은 tick()에서 줍는다.
+    fn start_hermes_pick(&mut self) {
+        if self.pick_pending {
+            return;
+        }
+        let (ptx, prx) = std::sync::mpsc::channel();
+        self.pick_rx = Some(prx);
+        self.pick_pending = true;
+        thread::spawn(move || {
+            use std::os::windows::process::CommandExt as _;
+            let ps = "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description='Hermes 설정 폴더 선택'; if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){[Console]::Out.Write($d.SelectedPath)}";
+            let out = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-STA", "-Command", ps])
+                .creation_flags(0x08000000)
+                .output();
+            let s = match out {
+                Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+                Err(_) => String::new(),
+            };
+            let _ = ptx.send(s);
+        });
+    }
+
     fn cycle_vision(&mut self) {
         self.vision = match self.vision.as_str() {
             "dynamic" => "static",
@@ -736,7 +823,7 @@ impl Dash {
     }
 
     fn slot_of_focus(&self) -> Option<usize> {
-        if matches!(self.modal, Some(Modal::EditRow { .. })) {
+        if matches!(self.modal, Some(Modal::EditRow { .. }) | Some(Modal::CfgEdit { .. })) {
             return Some(SLOT_MODAL);
         }
         match self.focus {
@@ -746,6 +833,7 @@ impl Dash {
             Some(Field::Ctx) => Some(3),
             Some(Field::Vram) => Some(4),
             Some(Field::Req) => Some(5),
+            Some(Field::Hermes) => Some(7),
             None => None,
         }
     }
@@ -758,6 +846,7 @@ impl Dash {
             3 => Some(Field::Ctx),
             4 => Some(Field::Vram),
             5 => Some(Field::Req),
+            7 => Some(Field::Hermes),
             _ => self.focus,
         };
         if let Some(h) = self.slot_handles.get(slot) {
@@ -805,13 +894,36 @@ impl Dash {
         }
         // 그 외 키는 입력 필드가 포커스된 경우 handle_input(WM_CHAR)에 양도
         if self.slot_of_focus().is_some() {
+            // v1.2: Enter — 모달 열려 있으면 어느 슬롯에서든 확정(기존엔 포커스
+            // 브랜치가 삼켜서 저장 버튼 클릭만 됐었음), 아니면 Base=적용.
+            if matches!(ks.key.as_str(), "enter" | "return") {
+                match self.modal.clone() {
+                    Some(Modal::EditRow { .. }) | Some(Modal::CfgEdit { .. }) => {
+                        self.commit_edit();
+                    }
+                    Some(Modal::Confirm { .. }) => self.confirm_ok(),
+                    Some(Modal::Note { .. }) => self.modal = None,
+                    None => {
+                        if self.slot_of_focus() == Some(0) {
+                            self.do_apply_path();
+                        }
+                    }
+                }
+                return;
+            }
             // Tab으로 필드 순환 (WM_CHAR로 오지 않을 수 있어 여기서 처리)
             if ks.key == "tab" {
-                if matches!(self.modal, Some(Modal::EditRow { .. })) {
+                if self.modal.is_some() {
                     return;
                 }
                 let cur = self.slot_of_focus().unwrap_or(0);
-                self.focus_slot((cur + 1) % 6, window);
+                let order = [0usize, 1, 2, 3, 4, 5, 7];
+                let nxt = order
+                    .iter()
+                    .position(|&s| s == cur)
+                    .map(|p| order[(p + 1) % order.len()])
+                    .unwrap_or(0);
+                self.focus_slot(nxt, window);
                 return;
             }
             // v1.1 수정: 백스페이스/딜리트/화살표는 WM_CHAR로 오지 않아
@@ -865,7 +977,7 @@ impl Dash {
                     self.confirm_ok();
                 }
             }
-            Some(Modal::EditRow { .. }) => {
+            Some(Modal::EditRow { .. }) | Some(Modal::CfgEdit { .. }) => {
                 if matches!(ks.key.as_str(), "enter" | "return") {
                     self.commit_edit();
                 }
@@ -883,6 +995,28 @@ impl Dash {
     fn tick(&mut self) {
         self.tick_n = self.tick_n.wrapping_add(1);
         self.blink = self.tick_n % 5 < 3;
+        // '폴더…' 대화상자 결과 수신 (대화로가 닫히면 채널이 닫힌다)
+        if self.pick_pending {
+            let done = match self.pick_rx.as_ref().map(|rx| rx.try_recv()) {
+                None => true,
+                Some(Ok(s)) => {
+                    if !s.is_empty() {
+                        self.hermes_path = s.clone();
+                        save_setting("hermes", &s);
+                        self.push_log(&format!("[GUI] Hermes 경로 지정: {s}"));
+                    } else {
+                        self.push_log("[GUI] Hermes 폴더 선택 취소됨");
+                    }
+                    true
+                }
+                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => true,
+                Some(Err(_)) => false,
+            };
+            if done {
+                self.pick_pending = false;
+                self.pick_rx = None;
+            }
+        }
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 Ev::Status(Some(d)) => {
@@ -1111,6 +1245,56 @@ fn splice_utf16(s: &mut String, r: std::ops::Range<usize>, ins: &str, caret: &mu
     out.push_str(&String::from_utf16_lossy(&units[b..]));
     *s = out;
     *caret = a + utf16len(ins);
+}
+
+fn cfg_get_path(cfg: &Value, path: &str) -> String {
+    let mut cur = cfg;
+    for k in path.split('.') {
+        match cur.get(k) {
+            Some(v) => cur = v,
+            None => return String::new(),
+        }
+    }
+    match cur {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// 도트 경로(예: engine.max-running)에 값 쓰기. 숫자/불린 자동 판별,
+/// 빈 문자열이면 키 제거. 중간 객체가 없으면 생성.
+fn apply_cfg_edit(cfg: &mut Value, path: &str, value: &str) {
+    let keys: Vec<&str> = path.split('.').collect();
+    let mut cur = cfg;
+    for k in &keys[..keys.len() - 1] {
+        if !cur.get(*k).map(|v| v.is_object()).unwrap_or(false) {
+            cur[*k] = serde_json::json!({});
+        }
+        match cur.get_mut(*k) {
+            Some(v) => cur = v,
+            None => return,
+        }
+    }
+    let last = keys[keys.len() - 1];
+    if value.is_empty() {
+        if let Some(o) = cur.as_object_mut() {
+            o.remove(last);
+        }
+        return;
+    }
+    let v = if value == "true" {
+        serde_json::json!(true)
+    } else if value == "false" {
+        serde_json::json!(false)
+    } else if let Ok(i) = value.parse::<i64>() {
+        serde_json::json!(i)
+    } else if let Ok(f) = value.parse::<f64>() {
+        serde_json::json!(f)
+    } else {
+        serde_json::json!(value)
+    };
+    cur[last] = v;
 }
 
 /// 포커스된 필드에 gpui 플랫폼 입력 이벤트(WM_CHAR/IME)를 전달하는 핸들러.
@@ -1517,7 +1701,7 @@ impl Render for Dash {
                     .bg(col(PURPLE, 0.18))
                     .text_color(col(PURPLE, 1.0))
                     .rounded(px(6.0))
-                    .child("v1.1"),
+                    .child("v1.1.1"),
             )
             .child(status_dot(up))
             .child(
@@ -1579,6 +1763,53 @@ impl Render for Dash {
                     80.0,
                     true,
                     cx.listener(|this, _, _, _| this.do_apply_path()),
+                ))
+                .into_any_element(),
+        );
+        path_children.push(lb("Hermes 경로  (hermes.exe가 있는 폴더 — 'Hermes 실행' 버튼용, Enter로 적용)"));
+        path_children.push(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(field_box(
+                    "f-hermes",
+                    self.hermes_path.clone(),
+                    focus == Some(Field::Hermes),
+                    blink,
+                    520.0,
+                    7,
+                    self.slot_handles[7].clone(),
+                    entity.clone(),
+                    cx.listener(move |this, _, window, _| {
+                        this.focus = Some(Field::Hermes);
+                        this.caret[7] = utf16len(&this.hermes_path);
+                        let h = this.slot_handles[7].clone();
+                        window.focus(&h);
+                    }),
+                ))
+                .when(!self.hermes_path.trim().is_empty(), |d| {
+                    d.child(btn(
+                        "b-hermesx",
+                        "✕".into(),
+                        RED,
+                        34.0,
+                        true,
+                        cx.listener(|this, _, _, cx2| {
+                            this.hermes_path.clear();
+                            save_setting("hermes", "");
+                            this.push_log("[GUI] Hermes 경로 해제 — 자동 탐색 사용");
+                            cx2.notify();
+                        }),
+                    ))
+                })
+                .child(btn(
+                    "b-hermespick",
+                    "폴더…".into(),
+                    ACCENT,
+                    80.0,
+                    !self.pick_pending,
+                    cx.listener(|this, _, _, _| this.start_hermes_pick()),
                 ))
                 .into_any_element(),
         );
@@ -1694,11 +1925,6 @@ impl Render for Dash {
                 let mark = if r.enabled { "☑" } else { "☐" };
                 let mark_color = if r.enabled { GREEN } else { TEXT_SUB };
                 let file = base_name(&r.path).to_string();
-                let temp_disp = if r.enabled && !r.temp.is_empty() {
-                    format!("T {}", r.temp)
-                } else {
-                    "T —".into()
-                };
                 let alias_disp: String = if r.alias.chars().count() > 20 {
                     let t: String = r.alias.chars().take(19).collect();
                     format!("{t}…")
@@ -1748,16 +1974,6 @@ impl Render for Dash {
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, window, _| this.open_edit(i, true, window)))
                             .child(alias_disp),
-                    )
-                    .child(
-                        div()
-                            .id(ElementId::from(SharedString::from(format!("mtemp{i}"))))
-                            .w(px(70.0))
-                            .text_size(px(12.5))
-                            .text_color(col(AMBER, 1.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, _| this.open_edit(i, false, window)))
-                            .child(temp_disp),
                     )
                     .child(
                         div()
@@ -2155,6 +2371,70 @@ impl Render for Dash {
                     ],
                 )
             }
+            Modal::CfgEdit { path, label } => modal_card(
+                &format!("{label} 수정"),
+                ACCENT,
+                vec![
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(col(TEXT_SUB, 1.0))
+                        .child(format!(
+                            "{path} — Enter로 저장, Esc로 취소 · 비우면 설정에서 제거"
+                        ))
+                        .into_any_element(),
+                    div()
+                        .id(ElementId::from("f-cfg"))
+                        .track_focus(&self.slot_handles[SLOT_MODAL])
+                        .h(px(34.0))
+                        .flex()
+                        .items_center()
+                        .px_2()
+                        .bg(col(INSET, 1.0))
+                        .border_1()
+                        .border_color(col(ACCENT, 1.0))
+                        .rounded(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(col(TEXT, 1.0))
+                                .child(if self.marked[SLOT_MODAL].is_empty() {
+                                    self.edit_buf.clone()
+                                } else {
+                                    format!("{}▏{}", self.edit_buf, self.marked[SLOT_MODAL])
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(col(ACCENT, 1.0))
+                                .child(if blink { "▎" } else { "  " }.to_string()),
+                        )
+                        .child(InputBridge {
+                            fh: self.slot_handles[SLOT_MODAL].clone(),
+                            dash: entity.clone(),
+                            slot: SLOT_MODAL,
+                        })
+                        .into_any_element(),
+                ],
+                vec![
+                    btn(
+                        "m-cfg-cancel",
+                        "취소".into(),
+                        TEXT_SUB,
+                        90.0,
+                        true,
+                        cx.listener(|this, _, _, _| this.modal = None),
+                    ),
+                    btn(
+                        "m-cfg-ok",
+                        "저장".into(),
+                        GREEN,
+                        90.0,
+                        true,
+                        cx.listener(|this, _, _, _| this.commit_edit()),
+                    ),
+                ],
+            ),
             Modal::EditRow {
                 idx: _,
                 alias_mode,
@@ -2229,6 +2509,157 @@ impl Render for Dash {
 
         // gpui flex_col에서 %폭은 자식 min-content에 밀린다 → 뷰포트 기반 px 폭
         let card_w = window.viewport_size().width - px(32.0);
+        // v1.2 세부설정 확장 섹션 (온도 + config 세부) — 클릭 토글
+        let mut adv_inner: Vec<AnyElement> = Vec::new();
+        if self.adv_open {
+            adv_inner.push(lb("모델 온도  (클릭하여 수정 — 비우면 설정에서 제거)"));
+            for (i, r) in self.rows.iter().enumerate() {
+                let tv = if r.temp.is_empty() {
+                    "—".to_string()
+                } else {
+                    r.temp.clone()
+                };
+                adv_inner.push(
+                    div()
+                        .id(ElementId::from(SharedString::from(format!("advt{i}"))))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .bg(col(INSET, 0.5))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, _| {
+                            this.open_edit(i, false, window)
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.0))
+                                .text_color(col(TEXT, 1.0))
+                                .child({
+                                    let mut s: String = r.alias.chars().take(30).collect();
+                                    if r.alias.chars().count() > 30 {
+                                        s.push('…');
+                                    }
+                                    s
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(col(AMBER, 1.0))
+                                .child(format!("T {tv}")),
+                        )
+                        .into_any_element(),
+                );
+            }
+            adv_inner.push(lb("config 세부  (basalt_config.json — '설정 저장' 시 반영)"));
+            for (path, label, is_bool) in [
+                ("engine.resident-experts", "상주 전문가 (resident-experts)", true),
+                ("engine.expert-cache", "전문가 캐시 (expert-cache)", false),
+                ("engine.spec", "전문가 수 (spec)", false),
+                ("engine.max-running", "동시 실행 (max-running)", false),
+                ("engine.ram-reserve-mib", "RAM 예약 (ram-reserve-mib)", false),
+                ("server.request-lines", "요청 로그 (request-lines)", true),
+            ] {
+                let curv = cfg_get_path(&self.cfg, path);
+                let show = if is_bool {
+                    if curv == "true" {
+                        "켜기"
+                    } else {
+                        "끄기"
+                    }
+                    .to_string()
+                } else if curv.is_empty() {
+                    "미설정".to_string()
+                } else {
+                    curv.clone()
+                };
+                let p = path.to_string();
+                let lbl = label.to_string();
+                let lbl_click = lbl.clone();
+                adv_inner.push(
+                    div()
+                        .id(ElementId::from(SharedString::from(format!("advc::{p}"))))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .bg(col(INSET, 0.5))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx2| {
+                            if is_bool {
+                                this.toggle_cfg_bool(&p);
+                                cx2.notify();
+                            } else {
+                                this.open_cfg_edit(&p, &lbl_click, window);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.0))
+                                .text_color(col(TEXT, 1.0))
+                                .child(lbl),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(col(if is_bool { GREEN } else { ACCENT }, 1.0))
+                                .child(show),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        let adv_panel = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_3()
+            .bg(col(CARD, 1.0))
+            .border_1()
+            .border_color(col(BORDER, 1.0))
+            .rounded(px(10.0))
+            .child(
+                div()
+                    .id(ElementId::from("adv-toggle"))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, _| {
+                        this.adv_open = !this.adv_open;
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(col(ACCENT, 1.0))
+                            .child(if self.adv_open {
+                                "▾ 세부 설정 · 온도"
+                            } else {
+                                "▸ 세부 설정 · 온도"
+                            }
+                            .to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(10.5))
+                            .text_color(col(TEXT_SUB, 1.0))
+                            .child("모델 온도 · config 세부 (클릭으로 펼침)"),
+                    ),
+            )
+            .when(self.adv_open, |d| d.children(adv_inner));
+
         let content = div()
             .id("root")
             .track_focus(&self.root_focus)
@@ -2239,10 +2670,6 @@ impl Render for Dash {
             .flex_col()
             .gap_2()
             .p_4()
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                let ks = ev.keystroke.clone();
-                this.handle_key(&ks, window, cx);
-            }))
             .child(header)
             .child(card_body("Basalt 경로".into(), card_w, path_children))
             .child(card_body("서버 제어".into(), card_w, ctl_children))
@@ -2250,6 +2677,7 @@ impl Render for Dash {
             .child(card_body("의존성".into(), card_w, dep_children))
             .child(card_body("서버 설정".into(), card_w, cfg_children))
             .child(card_body("자원".into(), card_w, res_children))
+            .child(adv_panel)
             .child(card_body("로그".into(), card_w, log_children));
 
         div()
@@ -2257,6 +2685,13 @@ impl Render for Dash {
             .size_full()
             .bg(col(BG, 1.0))
             .text_color(col(TEXT, 1.0))
+            // v1.2: 키 리스너는 최상위 조상에 부착. 모달은 content의 형제라
+            // content에 붙이면 모달 포커스 시 dispatch_path에 안 잡혀
+            // 백스페이스/화살표가 죽어 있었음(12-12 실측: diff bbox = None).
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let ks = ev.keystroke.clone();
+                this.handle_key(&ks, window, cx);
+            }))
             .child(content)
             .when_some(overlay, |d, o| d.child(o))
     }
@@ -2352,7 +2787,7 @@ fn main() {
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Basalt 서버 관리자 v1.1")),
+                    title: Some(SharedString::from("Basalt 서버 관리자 v1.1.1")),
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(980.0), px(680.0))),

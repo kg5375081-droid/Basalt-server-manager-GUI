@@ -725,24 +725,88 @@ pub fn install_deps(reqf: &Path, paths: &Paths) -> Vec<String> {
 // ---------------- v1.1: Hermes 실행 ----------------
 /// D:\Hermes\bin\hermes.exe (또는 후보 경로)를 사용자용 콘솔 창에서 기동.
 /// cmd /K 로 창을 남겨 대화가 가능하게 한다. 실패 시 한국어 에러 문자열.
-pub fn launch_hermes_proc() -> Result<(), String> {
-    const CANDIDATES: [&str; 3] = [
-        "D:\\Hermes\\bin\\hermes.exe",
-        "D:\\Hermes\\hermes-agent\\.hermes\\bin\\hermes.exe",
-        "C:\\Users\\WELCOME\\AppData\\Local\\hermes\\bin\\hermes.exe",
-    ];
-    let exe = CANDIDATES
-        .iter()
-        .map(Path::new)
-        .find(|p| p.is_file())
-        .ok_or("Hermes 실행 파일(Hermes.exe)을 찾을 수 없어요.")?;
-    let mut c = std::process::Command::new("cmd.exe");
-    c.args(["/K", &format!("\"{}\"", exe.display())]);
-    if let Some(dir) = exe.parent().and_then(|p| p.parent()) {
-        c.current_dir(dir);
+/// hermes.exe가 있는 폴더인지 (루트 또는 루트\bin 모두 허용).
+pub fn is_hermes_dir(p: &Path) -> bool {
+    p.join("hermes.exe").is_file() || p.join("bin").join("hermes.exe").is_file()
+}
+
+/// Hermes 경로 미지정 시 자동 탐색 후보 — 이 PC 전용 하드코딩 없이
+/// 환경변수/Basalt 경로 인접/PATH/일반 드라이브 순으로 훑는다.
+fn hermes_auto_candidates() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    {
+        let mut push = |v: PathBuf| {
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        };
+        let envp = |k: &str| std::env::var_os(k).map(PathBuf::from);
+        if let Some(h) = envp("HERMES_HOME") {
+            push(h.join("bin").join("hermes.exe"));
+            push(h.join("hermes.exe"));
+        }
+        let home = envp("USERPROFILE");
+        if let Some(h) = home.as_ref() {
+            push(h.join("AppData")
+                .join("Local")
+                .join("hermes")
+                .join("bin")
+                .join("hermes.exe"));
+            push(h.join("hermes-agent").join(".hermes").join("bin").join("hermes.exe"));
+            push(h.join(".hermes").join("bin").join("hermes.exe"));
+        }
+        if let Some(path) = envp("PATH") {
+            for d in std::env::split_paths(&path) {
+                push(d.join("hermes.exe"));
+            }
+        }
+        for drv in ["C:", "D:", "E:"] {
+            for sub in ["Hermes", "hermes", "Hermes\\bin", "hermes\\bin"] {
+                let base = PathBuf::from(format!("{}\\{}", drv, sub));
+                push(base.join("hermes.exe"));
+                push(base.join("bin").join("hermes.exe"));
+            }
+        }
     }
-    // 콘솔 창이 보여야 하는 기동이므로 CREATE_NO_WINDOW를 쓰지 않는다.
-    c.spawn()
-        .map_err(|e| format!("Hermes 실행에 실패했어요: {e}"))?;
-    Ok(())
+    out
+}
+
+/// 'Hermes 실행' 버튼 — v1.2: 사용자가 지정한 폴더 우선, 비우면 자동 탐색.
+/// 성공 시 실제 실행한 파일 경로를 돌려 로그에 표시한다.
+pub fn launch_hermes_proc(preferred: &str) -> Result<String, String> {
+    let mut prefs: Vec<PathBuf> = Vec::new();
+    let t = preferred.trim().trim_matches('"').trim_end_matches(['\\', '/']);
+    if !t.is_empty() {
+        let pd = PathBuf::from(t);
+        prefs.push(pd.join("hermes.exe"));
+        prefs.push(pd.join("bin").join("hermes.exe"));
+        if pd
+            .file_name()
+            .map(|n| n.to_string_lossy().eq_ignore_ascii_case("hermes.exe"))
+            .unwrap_or(false)
+        {
+            prefs.push(pd.clone());
+        }
+    }
+    let mut errs: Vec<String> = Vec::new();
+    for exe in prefs.iter().chain(hermes_auto_candidates().iter()) {
+        if !exe.is_file() {
+            continue;
+        }
+        let mut c = std::process::Command::new("cmd.exe");
+        c.args(["/K", &format!("\"{}\"", exe.display())]);
+        if let Some(dir) = exe.parent().and_then(|p| p.parent()) {
+            c.current_dir(dir);
+        }
+        // 콘솔 창이 보여야 하는 기동이므로 CREATE_NO_WINDOW를 쓰지 않는다.
+        match c.spawn() {
+            Ok(_) => return Ok(exe.display().to_string()),
+            Err(e) => errs.push(format!("{}: {e}", exe.display())),
+        }
+    }
+    if errs.is_empty() {
+        Err("Hermes 실행 파일(hermes.exe)을 찾을 수 없어요.\n\nBasalt 경로 아래 Hermes 경로에서 '폴더…'로 지정해주세요.\n(비워 두면 자동 탐색을 사용해요)".to_string())
+    } else {
+        Err(format!("Hermes 실행 실패:\n{}", errs.join("\n")))
+    }
 }
