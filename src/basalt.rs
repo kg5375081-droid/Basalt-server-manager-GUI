@@ -721,3 +721,28 @@ pub fn install_deps(reqf: &Path, paths: &Paths) -> Vec<String> {
     }
     msgs
 }
+
+// ---------------- v1.1: Hermes 실행 ----------------
+/// D:\Hermes\bin\hermes.exe (또는 후보 경로)를 사용자용 콘솔 창에서 기동.
+/// cmd /K 로 창을 남겨 대화가 가능하게 한다. 실패 시 한국어 에러 문자열.
+pub fn launch_hermes_proc() -> Result<(), String> {
+    const CANDIDATES: [&str; 3] = [
+        "D:\\Hermes\\bin\\hermes.exe",
+        "D:\\Hermes\\hermes-agent\\.hermes\\bin\\hermes.exe",
+        "C:\\Users\\WELCOME\\AppData\\Local\\hermes\\bin\\hermes.exe",
+    ];
+    let exe = CANDIDATES
+        .iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+        .ok_or("Hermes 실행 파일(Hermes.exe)을 찾을 수 없어요.")?;
+    let mut c = std::process::Command::new("cmd.exe");
+    c.args(["/K", &format!("\"{}\"", exe.display())]);
+    if let Some(dir) = exe.parent().and_then(|p| p.parent()) {
+        c.current_dir(dir);
+    }
+    // 콘솔 창이 보여야 하는 기동이므로 CREATE_NO_WINDOW를 쓰지 않는다.
+    c.spawn()
+        .map_err(|e| format!("Hermes 실행에 실패했어요: {e}"))?;
+    Ok(())
+}

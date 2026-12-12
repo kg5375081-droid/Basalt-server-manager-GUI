@@ -26,6 +26,7 @@ const ACCENT: u32 = 0x4f8ef7;
 const GREEN: u32 = 0x5fbf8c;
 const RED: u32 = 0xd9605f;
 const AMBER: u32 = 0xd9a15f;
+const PURPLE: u32 = 0xa78bfa;
 
 fn col(hex: u32, a: f32) -> Hsla {
     Rgba {
@@ -219,6 +220,8 @@ pub struct Dash {
     focus: Option<Field>,
     blink: bool,
     scroll: ScrollHandle,
+    root_focus: FocusHandle,
+    focus_try: u32,
     tick_n: u32,
     cfg: Value,
     rows: Vec<ModelRow>,
@@ -247,10 +250,14 @@ pub struct Dash {
     tx: Sender<Ev>,
     shared: Arc<Mutex<Shared>>,
     busy_flag: Arc<AtomicBool>,
+    slot_handles: Vec<FocusHandle>,
+    caret: Vec<usize>,
+    marked: Vec<String>,
+    edit_buf: String,
 }
 
 impl Dash {
-    fn new() -> Dash {
+    fn new(cx: &mut App) -> Dash {
         let settings = load_settings();
         let saved = settings
             .get("root")
@@ -319,6 +326,8 @@ impl Dash {
             focus: None,
             blink: true,
             scroll: ScrollHandle::new(),
+            root_focus: cx.focus_handle(),
+            focus_try: 0,
             tick_n: 0,
             cfg,
             rows,
@@ -347,6 +356,10 @@ impl Dash {
             tx,
             shared,
             busy_flag,
+            slot_handles: (0..7).map(|_| cx.focus_handle()).collect(),
+            caret: vec![0; 7],
+            marked: vec![String::new(); 7],
+            edit_buf: String::new(),
         };
         d.scan_deps();
         d
@@ -394,6 +407,37 @@ impl Dash {
             Field::Ctx => &mut self.ctx,
             Field::Vram => &mut self.vram,
             Field::Req => &mut self.req,
+        }
+    }
+
+    fn slot_text(&self, s: usize) -> &str {
+        match s {
+            0 => &self.base,
+            1 => &self.host,
+            2 => &self.port,
+            3 => &self.ctx,
+            4 => &self.vram,
+            5 => &self.req,
+            _ => &self.edit_buf,
+        }
+    }
+
+    fn slot_text_mut(&mut self, s: usize) -> &mut String {
+        match s {
+            0 => &mut self.base,
+            1 => &mut self.host,
+            2 => &mut self.port,
+            3 => &mut self.ctx,
+            4 => &mut self.vram,
+            5 => &mut self.req,
+            _ => &mut self.edit_buf,
+        }
+    }
+
+    fn launch_hermes(&mut self) {
+        match launch_hermes_proc() {
+            Ok(()) => self.push_log("[GUI] Hermes 실행 요청"),
+            Err(e) => self.modal = Some(Modal::Note { text: e }),
         }
     }
 
@@ -650,18 +694,24 @@ impl Dash {
         }
     }
 
-    fn open_edit(&mut self, i: usize, alias_mode: bool) {
+    fn open_edit(&mut self, i: usize, alias_mode: bool, window: &mut Window) {
         let Some(r) = self.rows.get(i) else { return };
         let value = if alias_mode { r.alias.clone() } else { r.temp.clone() };
+        self.edit_buf = value;
+        let caret = utf16len(&self.edit_buf);
+        self.caret[SLOT_MODAL] = caret;
         self.modal = Some(Modal::EditRow {
             idx: i,
             alias_mode,
-            value,
+            value: self.edit_buf.clone(),
         });
+        let h = self.slot_handles[SLOT_MODAL].clone();
+        window.focus(&h);
     }
 
     fn commit_edit(&mut self) {
-        if let Some(Modal::EditRow { idx, alias_mode, value }) = self.modal.clone() {
+        if let Some(Modal::EditRow { idx, alias_mode, .. }) = self.modal.clone() {
+            let value = self.edit_buf.clone();
             if let Some(r) = self.rows.get_mut(idx) {
                 if alias_mode {
                     if !value.trim().is_empty() {
@@ -673,6 +723,7 @@ impl Dash {
             }
         }
         self.modal = None;
+        self.marked[SLOT_MODAL].clear();
     }
 
     fn cycle_vision(&mut self) {
@@ -684,97 +735,147 @@ impl Dash {
         .to_string();
     }
 
-    // ---------------- 키보드 ----------------
-    fn type_text(&mut self, s: &str) {
-        if s.is_empty() {
-            return;
+    fn slot_of_focus(&self) -> Option<usize> {
+        if matches!(self.modal, Some(Modal::EditRow { .. })) {
+            return Some(SLOT_MODAL);
         }
-        match &mut self.modal {
-            Some(Modal::EditRow { value, .. }) => value.push_str(s),
-            _ => {
-                if let Some(f) = self.focus {
-                    self.field_mut(f).push_str(s);
-                }
-            }
-        }
-    }
-
-    fn backspace(&mut self) {
-        match &mut self.modal {
-            Some(Modal::EditRow { value, .. }) => {
-                value.pop();
-            }
-            _ => {
-                if let Some(f) = self.focus {
-                    self.field_mut(f).pop();
-                }
-            }
+        match self.focus {
+            Some(Field::Base) => Some(0),
+            Some(Field::Host) => Some(1),
+            Some(Field::Port) => Some(2),
+            Some(Field::Ctx) => Some(3),
+            Some(Field::Vram) => Some(4),
+            Some(Field::Req) => Some(5),
+            None => None,
         }
     }
 
-    fn handle_key(&mut self, ks: &Keystroke, cx: &mut App) {
+    fn focus_slot(&mut self, slot: usize, window: &mut Window) {
+        self.focus = match slot {
+            0 => Some(Field::Base),
+            1 => Some(Field::Host),
+            2 => Some(Field::Port),
+            3 => Some(Field::Ctx),
+            4 => Some(Field::Vram),
+            5 => Some(Field::Req),
+            _ => self.focus,
+        };
+        if let Some(h) = self.slot_handles.get(slot) {
+            let h = h.clone();
+            window.focus(&h);
+        }
+    }
+
+    // ---------------- 키보드 (v1.1: 문자 입력은 handle_input 경로가 담당,
+    // 여기서는 Esc/Enter(확인)/Tab(이동)/Ctrl+V(붙여넣기)만 처리) ----------------
+    fn handle_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut App) {
         if ks.modifiers.control || ks.modifiers.platform {
             if ks.key == "v" {
+                let Some(slot) = self.slot_of_focus() else { return };
                 if let Some(t) = cx
                     .read_from_clipboard()
                     .and_then(|i| i.text().map(|t| t.to_string()))
                 {
                     let clean: String = t.chars().filter(|c| !c.is_control()).collect();
-                    self.type_text(&clean);
+                    if clean.is_empty() {
+                        return;
+                    }
+                    let mut caret = self.caret[slot].min(utf16len(self.slot_text(slot)));
+                    let mut s = self.slot_text(slot).to_string();
+                    splice_utf16(&mut s, caret..caret, &clean, &mut caret);
+                    self.caret[slot] = caret;
+                    *self.slot_text_mut(slot) = s;
                 }
             }
             return;
         }
-        if self.modal.is_some() {
-            match ks.key.as_str() {
-                "backspace" => self.backspace(),
-                "enter" | "return" => match self.modal.clone() {
-                    Some(Modal::EditRow { .. }) => self.commit_edit(),
-                    Some(Modal::Confirm { .. }) => self.confirm_ok(),
-                    _ => self.modal = None,
-                },
-                "escape" => self.modal = None,
-                _ => {
-                    if let Some(ch) = &ks.key_char {
-                        let c: String = ch.chars().filter(|c| !c.is_control()).collect();
-                        if !c.is_empty() {
-                            self.type_text(&c);
-                        }
-                    }
-                }
+        // Esc는 항상 최우선: 모달 닫기 → 포커스 해제
+        if ks.key == "escape" {
+            if self.modal.is_some() {
+                self.modal = None;
+                self.marked.iter_mut().for_each(|m| m.clear());
+                window.blur();
+                self.focus = None;
+                return;
+            }
+            if self.focus.take().is_some() {
+                window.blur();
             }
             return;
         }
-        let Some(f) = self.focus else { return };
-        match ks.key.as_str() {
-            "backspace" => self.backspace(),
-            "escape" => self.focus = None,
-            "enter" | "return" => {
-                if f == Field::Base {
-                    self.focus = None;
-                    self.do_apply_path();
-                } else {
-                    self.focus = None;
+        // 그 외 키는 입력 필드가 포커스된 경우 handle_input(WM_CHAR)에 양도
+        if self.slot_of_focus().is_some() {
+            // Tab으로 필드 순환 (WM_CHAR로 오지 않을 수 있어 여기서 처리)
+            if ks.key == "tab" {
+                if matches!(self.modal, Some(Modal::EditRow { .. })) {
+                    return;
                 }
+                let cur = self.slot_of_focus().unwrap_or(0);
+                self.focus_slot((cur + 1) % 6, window);
+                return;
             }
-            "tab" => {
-                self.focus = Some(match f {
-                    Field::Base => Field::Host,
-                    Field::Host => Field::Port,
-                    Field::Port => Field::Ctx,
-                    Field::Ctx => Field::Vram,
-                    Field::Vram => Field::Req,
-                    Field::Req => Field::Base,
-                });
-            }
-            _ => {
-                if let Some(ch) = &ks.key_char {
-                    let c: String = ch.chars().filter(|c| !c.is_control()).collect();
-                    if !c.is_empty() {
-                        self.type_text(&c);
+            // v1.1 수정: 백스페이스/딜리트/화살표는 WM_CHAR로 오지 않아
+            // 여기서 직접 처리해야 한다 (기존엔 여기서 전부 삼켜졌음).
+            let slot = self.slot_of_focus().unwrap_or(0);
+            if matches!(
+                ks.key.as_str(),
+                "backspace" | "delete" | "left" | "right" | "home" | "end"
+            ) {
+                if matches!(ks.key.as_str(), "backspace" | "delete")
+                    && !self.marked[slot].is_empty()
+                {
+                    self.marked[slot].clear();
+                    return;
+                }
+                let len = utf16len(self.slot_text(slot));
+                let mut caret = self.caret[slot].min(len);
+                match ks.key.as_str() {
+                    "backspace" if caret > 0 => {
+                        let mut s = self.slot_text(slot).to_string();
+                        splice_utf16(&mut s, caret - 1..caret, "", &mut caret);
+                        *self.slot_text_mut(slot) = s;
                     }
+                    "delete" if caret < len => {
+                        let mut s = self.slot_text(slot).to_string();
+                        splice_utf16(&mut s, caret..caret + 1, "", &mut caret);
+                        *self.slot_text_mut(slot) = s;
+                    }
+                    "left" => caret = caret.saturating_sub(1),
+                    "right" => caret = (caret + 1).min(len),
+                    "home" => caret = 0,
+                    "end" => caret = len,
+                    _ => {}
+                }
+                self.caret[slot] = caret;
+                return;
+            }
+            // Base 경로 필드에서 Enter → 적용
+            if matches!(ks.key.as_str(), "enter" | "return")
+                && self.slot_of_focus() == Some(0)
+                && self.modal.is_none()
+            {
+                self.do_apply_path();
+            }
+            return;
+        }
+        // 포커스된 입력이 없을 때만: 모달 Confirm 단축키
+        match self.modal.clone() {
+            Some(Modal::Confirm { .. }) => {
+                if matches!(ks.key.as_str(), "enter" | "return") {
+                    self.confirm_ok();
                 }
             }
+            Some(Modal::EditRow { .. }) => {
+                if matches!(ks.key.as_str(), "enter" | "return") {
+                    self.commit_edit();
+                }
+            }
+            Some(Modal::Note { .. }) => {
+                if matches!(ks.key.as_str(), "enter" | "return") {
+                    self.modal = None;
+                }
+            }
+            None => {}
         }
     }
 
@@ -992,16 +1093,256 @@ fn btn(
         .into_any_element()
 }
 
+// ---------------- 실제 텍스트 입력 (v1.1) ----------------
+// 슬롯: 0=base 1=host 2=port 3=ctx 4=vram 5=req 6=모달(온도/별칭)
+const SLOT_MODAL: usize = 6;
+
+fn utf16len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+fn splice_utf16(s: &mut String, r: std::ops::Range<usize>, ins: &str, caret: &mut usize) {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let a = r.start.min(units.len());
+    let b = r.end.min(units.len()).max(a);
+    let mut out = String::new();
+    out.push_str(&String::from_utf16_lossy(&units[..a]));
+    out.push_str(ins);
+    out.push_str(&String::from_utf16_lossy(&units[b..]));
+    *s = out;
+    *caret = a + utf16len(ins);
+}
+
+/// 포커스된 필드에 gpui 플랫폼 입력 이벤트(WM_CHAR/IME)를 전달하는 핸들러.
+struct FieldHandler {
+    dash: Entity<Dash>,
+    slot: usize,
+}
+
+impl InputHandler for FieldHandler {
+    fn selected_text_range(
+        &mut self,
+        _force_reversed: bool,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Option<UTF16Selection> {
+        let d = self.dash.read(cx);
+        let len = utf16len(d.slot_text(self.slot));
+        let c = d.caret[self.slot].min(len);
+        Some(UTF16Selection {
+            range: c..c,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Option<std::ops::Range<usize>> {
+        let d = self.dash.read(cx);
+        let m = d.marked[self.slot].clone();
+        if m.is_empty() {
+            None
+        } else {
+            let s = utf16len(d.slot_text(self.slot));
+            Some(s..s + utf16len(&m))
+        }
+    }
+
+    fn text_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        _adjusted_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Option<String> {
+        let d = self.dash.read(cx);
+        let units: Vec<u16> = d.slot_text(self.slot).encode_utf16().collect();
+        let a = range_utf16.start.min(units.len());
+        let b = range_utf16.end.min(units.len()).max(a);
+        Some(String::from_utf16_lossy(&units[a..b]))
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        replacement_range: Option<std::ops::Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut App,
+    ) {
+        let dash = self.dash.clone();
+        let slot = self.slot;
+        let is_commit_enter = matches!(text, "\r" | "\n");
+        let is_tab = text == "\t";
+        let is_delete_signal = text.is_empty();
+        if !is_commit_enter && !is_tab && !is_delete_signal && text.chars().all(|c| c.is_control()) {
+            return;
+        }
+        dash.update(cx, |d, _cx| {
+            let text_len = utf16len(d.slot_text(slot));
+            let target = match replacement_range {
+                Some(r) => r,
+                None => {
+                    let ml = utf16len(&d.marked[slot]);
+                    if ml > 0 {
+                        text_len..text_len + ml
+                    } else {
+                        let c = d.caret[slot].min(text_len);
+                        // 백스페이스 신호: (None, "")
+                        if text.is_empty() && c > 0 {
+                            c - 1..c
+                        } else {
+                            c..c
+                        }
+                    }
+                }
+            };
+            d.marked[slot].clear();
+            if is_commit_enter {
+                if slot == SLOT_MODAL {
+                    d.commit_edit();
+                }
+                return;
+            }
+            if is_tab {
+                return;
+            }
+            let mut s = d.slot_text(slot).to_string();
+            splice_utf16(&mut s, target, text, &mut d.caret[slot]);
+            *d.slot_text_mut(slot) = s;
+        });
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.dash.update(cx, |d, _cx| {
+            let base = utf16len(d.slot_text(self.slot));
+            let start = match range_utf16 {
+                Some(r) => r.start,
+                None => base,
+            };
+            d.marked[self.slot] = new_text.to_string();
+            d.caret[self.slot] = new_selected_range
+                .map(|r| r.end)
+                .unwrap_or(start + utf16len(new_text));
+        });
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut App) {
+        self.dash.update(cx, |d, _cx| {
+            d.marked[self.slot].clear();
+        });
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        None
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+/// 0크기 페인트 전용 요소: 이 필드가 포커스되면 윈도우 입력을 FieldHandler로 연결.
+struct InputBridge {
+    fh: FocusHandle,
+    dash: Entity<Dash>,
+    slot: usize,
+}
+
+impl IntoElement for InputBridge {
+    type Element = Self;
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for InputBridge {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(ElementId::Name(format!("bridge-{}", self.slot).into()))
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let lid = window.request_layout(Style::default(), [], cx);
+        (lid, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.handle_input(
+            &self.fh,
+            FieldHandler {
+                dash: self.dash.clone(),
+                slot: self.slot,
+            },
+            cx,
+        );
+    }
+}
+
 fn field_box(
     id: &'static str,
     value: String,
     focused: bool,
     blink: bool,
     width: f32,
+    slot: usize,
+    fh: FocusHandle,
+    dash: Entity<Dash>,
     on: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
         .id(ElementId::from(id))
+        .track_focus(&fh)
         .w(px(width))
         .h(px(30.0))
         .flex()
@@ -1025,6 +1366,7 @@ fn field_box(
                 .text_color(col(ACCENT, 1.0))
                 .child(if focused && blink { "▎" } else { "  " }.to_string()),
         )
+        .child(InputBridge { fh, dash, slot })
         .into_any_element()
 }
 
@@ -1119,7 +1461,13 @@ fn status_dot(up: bool) -> AnyElement {
 
 // ---------------- 렌더 ----------------
 impl Render for Dash {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 부팅 직후 창에 포커스 경로가 없어 키보드 이벤트가 드롭되던 버그 대응:
+        // 두 번째 렌더(첫 페인트 이후)에 루트를 1회 포커싱한다.
+        self.focus_try += 1;
+        if self.focus_try == 2 {
+            window.focus(&self.root_focus);
+        }
         let rows = self.rows.clone();
         let modal = self.modal.clone();
         let vision = self.vision.clone();
@@ -1127,6 +1475,7 @@ impl Render for Dash {
         let up = self.up;
         let focus = self.focus;
         let blink = self.blink;
+        let entity = cx.entity();
 
         // 헤더
         let uptime_txt = self
@@ -1158,6 +1507,17 @@ impl Render for Dash {
                     .font_weight(FontWeight(800.0))
                     .text_color(col(TEXT, 1.0))
                     .child("Basalt 서버 관리자"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight(700.0))
+                    .px_2()
+                    .py_0p5()
+                    .bg(col(PURPLE, 0.18))
+                    .text_color(col(PURPLE, 1.0))
+                    .rounded(px(6.0))
+                    .child("v1.1"),
             )
             .child(status_dot(up))
             .child(
@@ -1194,7 +1554,15 @@ impl Render for Dash {
                     focus == Some(Field::Base),
                     blink,
                     520.0,
-                    cx.listener(|this, _, _, _| this.focus = Some(Field::Base)),
+                    0,
+                    self.slot_handles[0].clone(),
+                    entity.clone(),
+                    cx.listener(move |this, _, window, _| {
+                        this.focus = Some(Field::Base);
+                        this.caret[0] = utf16len(&this.base);
+                        let h = this.slot_handles[0].clone();
+                        window.focus(&h);
+                    }),
                 ))
                 .child(btn(
                     "b-autopath",
@@ -1292,6 +1660,14 @@ impl Render for Dash {
                     true,
                     cx.listener(|this, _, _, _| this.open_logs()),
                 ))
+                .child(btn(
+                    "b-hermes",
+                    "Hermes 실행".into(),
+                    PURPLE,
+                    110.0,
+                    true,
+                    cx.listener(|this, _, _, _| this.launch_hermes()),
+                ))
                 .into_any_element(),
         );
         if busy {
@@ -1323,6 +1699,12 @@ impl Render for Dash {
                 } else {
                     "T —".into()
                 };
+                let alias_disp: String = if r.alias.chars().count() > 20 {
+                    let t: String = r.alias.chars().take(19).collect();
+                    format!("{t}…")
+                } else {
+                    r.alias.clone()
+                };
                 div()
                     .flex()
                     .items_center()
@@ -1349,6 +1731,8 @@ impl Render for Dash {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .text_size(px(12.5))
                                     .text_color(col(TEXT, 1.0))
                                     .child(file.clone()),
@@ -1358,11 +1742,12 @@ impl Render for Dash {
                         div()
                             .id(ElementId::from(SharedString::from(format!("malias{i}"))))
                             .w(px(220.0))
+                            .overflow_hidden()
                             .text_size(px(12.5))
                             .text_color(col(ACCENT, 1.0))
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, _| this.open_edit(i, true)))
-                            .child(r.alias.clone()),
+                            .on_click(cx.listener(move |this, _, window, _| this.open_edit(i, true, window)))
+                            .child(alias_disp),
                     )
                     .child(
                         div()
@@ -1371,7 +1756,7 @@ impl Render for Dash {
                             .text_size(px(12.5))
                             .text_color(col(AMBER, 1.0))
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, _| this.open_edit(i, false)))
+                            .on_click(cx.listener(move |this, _, window, _| this.open_edit(i, false, window)))
                             .child(temp_disp),
                     )
                     .child(
@@ -1408,7 +1793,15 @@ impl Render for Dash {
                     focus == Some(Field::Req),
                     blink,
                     520.0,
-                    cx.listener(|this, _, _, _| this.focus = Some(Field::Req)),
+                    5,
+                    self.slot_handles[5].clone(),
+                    entity.clone(),
+                    cx.listener(move |this, _, window, _| {
+                        this.focus = Some(Field::Req);
+                        this.caret[5] = utf16len(&this.req);
+                        let h = this.slot_handles[5].clone();
+                        window.focus(&h);
+                    }),
                 ))
                 .child(btn(
                     "b-rescan",
@@ -1429,7 +1822,7 @@ impl Render for Dash {
                 .into_any_element(),
             multiline(&self.deps_msg, 11.5, TEXT_SUB, false),
             {
-                let dw = (_window.viewport_size().width - px(88.0)) / 2.0;
+                let dw = (window.viewport_size().width - px(88.0)) / 2.0;
                 let dl = self.deps_lines.clone();
                 let cell = |s: &String| {
                     let c = if s.starts_with('\u{2714}') {
@@ -1488,7 +1881,15 @@ impl Render for Dash {
                             focus == Some(Field::Host),
                             blink,
                             140.0,
-                            cx.listener(|this, _, _, _| this.focus = Some(Field::Host)),
+                            1,
+                            self.slot_handles[1].clone(),
+                            entity.clone(),
+                            cx.listener(move |this, _, window, _| {
+                                this.focus = Some(Field::Host);
+                                this.caret[1] = utf16len(&this.host);
+                                let h = this.slot_handles[1].clone();
+                                window.focus(&h);
+                            }),
                         )),
                 )
                 .child(
@@ -1503,7 +1904,15 @@ impl Render for Dash {
                             focus == Some(Field::Port),
                             blink,
                             90.0,
-                            cx.listener(|this, _, _, _| this.focus = Some(Field::Port)),
+                            2,
+                            self.slot_handles[2].clone(),
+                            entity.clone(),
+                            cx.listener(move |this, _, window, _| {
+                                this.focus = Some(Field::Port);
+                                this.caret[2] = utf16len(&this.port);
+                                let h = this.slot_handles[2].clone();
+                                window.focus(&h);
+                            }),
                         )),
                 )
                 .child(
@@ -1518,7 +1927,15 @@ impl Render for Dash {
                             focus == Some(Field::Ctx),
                             blink,
                             110.0,
-                            cx.listener(|this, _, _, _| this.focus = Some(Field::Ctx)),
+                            3,
+                            self.slot_handles[3].clone(),
+                            entity.clone(),
+                            cx.listener(move |this, _, window, _| {
+                                this.focus = Some(Field::Ctx);
+                                this.caret[3] = utf16len(&this.ctx);
+                                let h = this.slot_handles[3].clone();
+                                window.focus(&h);
+                            }),
                         )),
                 )
                 .child(
@@ -1533,7 +1950,15 @@ impl Render for Dash {
                             focus == Some(Field::Vram),
                             blink,
                             110.0,
-                            cx.listener(|this, _, _, _| this.focus = Some(Field::Vram)),
+                            4,
+                            self.slot_handles[4].clone(),
+                            entity.clone(),
+                            cx.listener(move |this, _, window, _| {
+                                this.focus = Some(Field::Vram);
+                                this.caret[4] = utf16len(&this.vram);
+                                let h = this.slot_handles[4].clone();
+                                window.focus(&h);
+                            }),
                         )),
                 )
                 .child(
@@ -1733,7 +2158,7 @@ impl Render for Dash {
             Modal::EditRow {
                 idx: _,
                 alias_mode,
-                value,
+                value: _,
             } => modal_card(
                 if alias_mode { "별칭 수정" } else { "온도 수정" },
                 ACCENT,
@@ -1748,6 +2173,8 @@ impl Render for Dash {
                         })
                         .into_any_element(),
                     div()
+                        .id(ElementId::from("f-modal"))
+                        .track_focus(&self.slot_handles[SLOT_MODAL])
                         .h(px(34.0))
                         .flex()
                         .items_center()
@@ -1760,7 +2187,11 @@ impl Render for Dash {
                             div()
                                 .text_size(px(13.0))
                                 .text_color(col(TEXT, 1.0))
-                                .child(value),
+                                .child(if self.marked[SLOT_MODAL].is_empty() {
+                                    self.edit_buf.clone()
+                                } else {
+                                    format!("{}▏{}", self.edit_buf, self.marked[SLOT_MODAL])
+                                }),
                         )
                         .child(
                             div()
@@ -1768,6 +2199,11 @@ impl Render for Dash {
                                 .text_color(col(ACCENT, 1.0))
                                 .child(if blink { "▎" } else { "  " }.to_string()),
                         )
+                        .child(InputBridge {
+                            fh: self.slot_handles[SLOT_MODAL].clone(),
+                            dash: entity.clone(),
+                            slot: SLOT_MODAL,
+                        })
                         .into_any_element(),
                 ],
                 vec![
@@ -1792,9 +2228,10 @@ impl Render for Dash {
         });
 
         // gpui flex_col에서 %폭은 자식 min-content에 밀린다 → 뷰포트 기반 px 폭
-        let card_w = _window.viewport_size().width - px(32.0);
+        let card_w = window.viewport_size().width - px(32.0);
         let content = div()
             .id("root")
+            .track_focus(&self.root_focus)
             .size_full()
             .min_w_0()
             .w_full().overflow_y_scroll().track_scroll(&self.scroll)
@@ -1802,9 +2239,9 @@ impl Render for Dash {
             .flex_col()
             .gap_2()
             .p_4()
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let ks = ev.keystroke.clone();
-                this.handle_key(&ks, cx);
+                this.handle_key(&ks, window, cx);
             }))
             .child(header)
             .child(card_body("Basalt 경로".into(), card_w, path_children))
@@ -1859,24 +2296,25 @@ fn btn_s(
 
 fn main() {
     Application::new().run(|cx: &mut App| {
-        let dash = cx.new(|_cx| Dash::new());
+        let dash = cx.new(|cx| Dash::new(cx));
         let bg = cx.background_executor().clone();
         let dash2 = dash.clone();
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    // gpui 0.2.2: bounds are applied as PHYSICAL px at creation
-                    // even at 125% DPI (verified 2026-12-07). 1500x1160 phys = ~1200x928
-                    // logical viewport at 125%, which fits the 1180-px design width.
-                    size(px(1500.0), px(1160.0)),
+                    // Bounds 는 LOGICAL px(gpui PMv2 매니페스트로 창은 Per-Monitor-V2).
+                    // 125% 모니터에서 1500x1160 logical = phys 1875x1450 로 1080p 를
+                    // 넘쳐 하단이 잘렸던 것. 1180x850 logical 은 125% 에서 phys
+                    // 1475x1062 로 1080p 작업영역에 맞고 디자인 폭 1180 과 동일.
+                    size(px(1180.0), px(850.0)),
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Basalt 서버 관리자")),
+                    title: Some(SharedString::from("Basalt 서버 관리자 v1.1")),
                     ..Default::default()
                 }),
-                window_min_size: Some(size(px(1225.0), px(850.0))),
+                window_min_size: Some(size(px(980.0), px(680.0))),
                 ..Default::default()
             },
             move |_window: &mut Window, _cx| dash.clone(),
