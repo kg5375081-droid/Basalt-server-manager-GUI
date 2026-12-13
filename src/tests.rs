@@ -1292,3 +1292,139 @@ fn preset_dropdown_options_match_actual_candidates() {
     f.select(0, 2);
     assert_eq!(f.pack, 0);
 }
+
+// ---------------- v1.2.1b: Python 해석 폴백 (서버 시작 인수 · 패키지 검사) ----------------
+// 실설치·실서버를 건드리지 않는 오프라인 고정: 임시 디렉터리에 가짜 설치 트리만 만들어
+// 시작 인수 조합(a·b)과 해석 순서(c)를 검증한다.
+
+fn serve_fake_install(tag: &str, venv_py: bool, venv_pyw: bool) -> (std::path::PathBuf, Paths) {
+    let dir = std::env::temp_dir().join(format!("basalt-gui-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    fs::write(dir.join("bin").join("basalt.exe"), b"fake").unwrap();
+    if venv_py || venv_pyw {
+        fs::create_dir_all(dir.join("venv").join("Scripts")).unwrap();
+        if venv_py {
+            fs::write(dir.join("venv").join("Scripts").join("python.exe"), b"fake").unwrap();
+        }
+        if venv_pyw {
+            fs::write(dir.join("venv").join("Scripts").join("pythonw.exe"), b"fake").unwrap();
+        }
+    }
+    (dir.clone(), Paths::new(&dir))
+}
+
+fn arg_join(args: &[std::ffi::OsString]) -> String {
+    args.iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+// (a) venv 없음 → 시작 커맨드에 --python이 존재하면 안 된다 (P0 회귀 고정).
+#[test]
+fn serve_launch_omits_python_flag_without_venv() {
+    let (dir, paths) = serve_fake_install("launch-novenv", false, false);
+    let plan = serve_launch(&paths);
+    assert_eq!(plan.exe, paths.exe, "venv 없으면 basalt.exe 직접 기동");
+    let joined = arg_join(&plan.args);
+    assert!(
+        !joined.contains("--python"),
+        "venv 경로가 실재하지 않으면 --python을 생략해야 해요: {joined}"
+    );
+    assert_eq!(joined, format!("serve|--config|{}", paths.config.display()));
+    assert_eq!(
+        plan.creation_flags,
+        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// (b) venv 있음 → 기존(v1.2.1a까지)과 동일한 인수. 트레이너 환경 회귀 방지.
+#[test]
+fn serve_launch_keeps_python_flag_when_venv_exists() {
+    let (dir, paths) = serve_fake_install("launch-venv", true, false);
+    let plan = serve_launch(&paths);
+    assert_eq!(plan.exe, paths.exe);
+    let joined = arg_join(&plan.args);
+    assert_eq!(
+        joined,
+        format!(
+            "serve|--config|{}|--python|{}",
+            paths.config.display(),
+            paths.venv_py.display()
+        ),
+        "venv가 실재하면 이전과 동일한 인자여야 합니다"
+    );
+    assert_eq!(
+        plan.creation_flags,
+        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// pythonw 분기 로직은 그대로(pythonw 우선, --python 없음, NO_WINDOW 플래티 없음).
+#[test]
+fn serve_launch_pythonw_branch_unchanged() {
+    let (dir, paths) = serve_fake_install("launch-pyqw", true, true);
+    let plan = serve_launch(&paths);
+    assert_eq!(
+        plan.exe,
+        paths.venv_py.parent().unwrap().join("pythonw.exe"),
+        "pythonw 실재 시 pythonw 기동(기존 동작)"
+    );
+    let joined = arg_join(&plan.args);
+    assert_eq!(
+        joined,
+        format!(
+            "-m|serve.server|--engine-bin|{}|--config|{}",
+            paths.exe.display(),
+            paths.config.display()
+        )
+    );
+    assert_eq!(
+        plan.creation_flags,
+        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// (c) 해석 순서 고정: venv 우선 → PATH 차선. 후보 나열 순서도 확인.
+#[test]
+fn python_resolution_prefers_venv_then_path() {
+    let dir = std::env::temp_dir().join(format!("basalt-gui-pyres-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let venv_py = dir.join("venv").join("Scripts").join("python.exe");
+    let a = dir.join("pathA");
+    let b = dir.join("pathB");
+    fs::create_dir_all(&a).unwrap();
+    fs::create_dir_all(&b).unwrap();
+    let fake_path = format!("{};{}", a.display(), b.display());
+    // 둘 다 없음 → 실패 메시지
+    assert!(scan_python_or_message(&venv_py, &fake_path).is_err());
+    // PATH만 실재 → PATH 차선으로 해석
+    let a_py = a.join("python.exe");
+    fs::write(&a_py, b"fake").unwrap();
+    assert_eq!(scan_python_or_message(&venv_py, &fake_path).unwrap(), a_py);
+    // venv도 생겨야 → venv 우선
+    fs::create_dir_all(venv_py.parent().unwrap()).unwrap();
+    fs::write(&venv_py, b"fake").unwrap();
+    assert_eq!(scan_python_or_message(&venv_py, &fake_path).unwrap(), venv_py);
+    // 후보 나열 순서: venv → PATH 폴더 순서 그대로. 빈 항목은 버린다.
+    let cands = python_candidates(&venv_py, &format!("{};;{};", a.display(), b.display()));
+    assert_eq!(cands, vec![venv_py.clone(), a_py.clone(), b.join("python.exe")]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// 실패 메시지는 시도한 경로를 적는다 (사용자가 뭘 확인해야 하는지 알 수 있게).
+#[test]
+fn scan_python_failure_lists_tried_paths() {
+    let dir = std::env::temp_dir().join(format!("basalt-gui-pymsg-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("pathA")).unwrap();
+    let missing = dir.join("venv").join("Scripts").join("python.exe");
+    let err = scan_python_or_message(&missing, &dir.join("pathA").display().to_string()).unwrap_err();
+    assert!(err.contains(&missing.display().to_string()), "{err}");
+    assert!(err.contains("PATH"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+}

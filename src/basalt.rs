@@ -2,7 +2,7 @@
 use crate::win;
 use serde_json::{json, Value};
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
@@ -495,6 +495,56 @@ pub fn recover_corrupted(paths: &Paths, content: &Value) -> Result<String, Strin
 }
 
 // ---------------- 시작/중지 ----------------
+/// 설치 상태가 결정한 서버 시작 명령. 파일 읽기만 하는 함수로 분리해
+/// 인수 조합을 단위 테스트로 고정한다 (v1.2.1b).
+/// - pythonw.exe 실재 → pythonw로 serve.server 런처 기동 (기존 그대로).
+/// - pythonw 없음, venv python.exe 실재 → basalt.exe serve --config … --python <venv_py> (기존 그대로).
+/// - 둘 다 없음 → --python을 통째로 생략. 실재하지 않는 경로를 넘기면 라운처가
+///   "cannot run …: No such file or directory"로 죽는다(v1.2.1a까지의 P0 결함).
+///   생략하면 라운처가 PATH 등에서 Python을 스스로 발견한다.
+pub struct ServeLaunch {
+    pub exe: PathBuf,
+    pub args: Vec<OsString>,
+    pub creation_flags: u32,
+}
+
+pub fn serve_launch(paths: &Paths) -> ServeLaunch {
+    let pythonw = paths
+        .venv_py
+        .parent()
+        .map(|d| d.join("pythonw.exe"))
+        .unwrap_or_default();
+    if pythonw.is_file() {
+        return ServeLaunch {
+            exe: pythonw,
+            args: vec![
+                "-m".into(),
+                "serve.server".into(),
+                "--engine-bin".into(),
+                paths.exe.as_os_str().to_os_string(),
+                "--config".into(),
+                paths.config.as_os_str().to_os_string(),
+            ],
+            creation_flags: DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+        };
+    }
+    let mut args: Vec<OsString> = vec![
+        "serve".into(),
+        "--config".into(),
+        paths.config.as_os_str().to_os_string(),
+    ];
+    // venv python은 실재 파일일 때만 --python으로 넘긴다. 없으면 생략 → 엔진 기본 발견.
+    if paths.venv_py.is_file() {
+        args.push("--python".into());
+        args.push(paths.venv_py.as_os_str().to_os_string());
+    }
+    ServeLaunch {
+        exe: paths.exe.clone(),
+        args,
+        creation_flags: DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+    }
+}
+
 /// 서버 시작. 로그 경로와 초기 기동을 확인할 프로세스 핸들
 pub fn start_server(paths: &Paths) -> Result<(PathBuf, std::process::Child), String> {
     if !paths.exe.is_file() {
@@ -507,28 +557,10 @@ pub fn start_server(paths: &Paths) -> Result<(PathBuf, std::process::Child), Str
     let log_path = paths.logs_dir.join(format!("gui-{}.stdout.log", stamp()));
     let file = fs::File::create(&log_path).map_err(|e| format!("로그 생성 실패: {e}"))?;
     let cache = paths.base.join("cache");
-    let pythonw = paths
-        .venv_py
-        .parent()
-        .map(|d| d.join("pythonw.exe"))
-        .unwrap_or_default();
-    let mut c = if pythonw.is_file() {
-        let mut c = Command::new(&pythonw);
-        c.args(["-m", "serve.server", "--engine-bin"]);
-        c.arg(&paths.exe);
-        c.arg("--config");
-        c.arg(&paths.config);
-        c.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-        c
-    } else {
-        let mut c = Command::new(&paths.exe);
-        c.args(["serve", "--config"]);
-        c.arg(&paths.config);
-        c.arg("--python");
-        c.arg(&paths.venv_py);
-        c.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-        c
-    };
+    let plan = serve_launch(paths);
+    let mut c = Command::new(&plan.exe);
+    c.args(&plan.args);
+    c.creation_flags(plan.creation_flags);
     c.current_dir(&paths.base);
     c.env("HF_HOME", cache.join("huggingface"));
     c.env("HF_HUB_CACHE", cache.join("huggingface").join("hub"));
@@ -649,24 +681,58 @@ for line in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8-sig").splitlines
 print(json.dumps([ok,lines]))
 "#;
 
+/// 패키지 검사에 쓸 Python 후보 순서: venv python.exe → PATH 각 폴더의 python.exe.
+/// 실재 여부는 확인하지 않고 나열만 한다(순수 함수). 빈 PATH 항목은
+/// 현재 작업 폴더 기준 상대경로 python.exe가 되어 잘못 잡힐 수 있어 넘긴다.
+pub fn python_candidates(venv_py: &Path, path_var: &str) -> Vec<PathBuf> {
+    let mut out = vec![venv_py.to_path_buf()];
+    for dir in env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        out.push(dir.join("python.exe"));
+    }
+    out
+}
+
+/// 패키지 검사용 Python 해석: venv 우선, PATH 차선 (v1.2.1b 폴백).
+/// 둘 다 없으면 시도한 경로를 적은 메시지를 되돌린다.
+pub fn scan_python_or_message(venv_py: &Path, path_var: &str) -> Result<PathBuf, String> {
+    let cands = python_candidates(venv_py, path_var);
+    if let Some(hit) = cands.iter().find(|p| p.is_file()) {
+        return Ok(hit.clone());
+    }
+    Err(format!(
+        "실행할 Python을 찾지 못했습니다 — 시도한 경로: {} · PATH의 {}개 폴더에서 python.exe 확인",
+        venv_py.display(),
+        cands.len() - 1
+    ))
+}
+
 pub fn scan_deps(reqf: &Path, venv_py: &Path) -> DepScan {
-    let failure = |summary: &str| DepScan {
-        summary: summary.into(),
+    let failure = |summary: String| DepScan {
+        summary,
         lines: vec![],
     };
     if !reqf.is_file() {
-        return failure("패키지 목록 파일을 찾지 못했습니다.");
+        return failure("패키지 목록 파일을 찾지 못했습니다.".into());
     }
-    let Ok(out) = Command::new(venv_py)
+    let path_var = env::var("PATH").unwrap_or_default();
+    let py = match scan_python_or_message(venv_py, &path_var) {
+        Ok(py) => py,
+        Err(msg) => return failure(msg),
+    };
+    let used_path_fallback = py != venv_py;
+    let Ok(out) = Command::new(&py)
         .args(["-B", "-c", CHECK_REQUIREMENTS])
         .arg(reqf)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     else {
-        return failure("가상환경의 Python을 실행할 수 없습니다.");
+        return failure(format!("Python을 실행할 수 없습니다: {}", py.display()));
     };
     let Ok((ok, mut lines)) = serde_json::from_slice::<(usize, Vec<String>)>(&out.stdout) else {
-        return failure("패키지 검사 실패 · 파일 형식과 가상환경의 pip를 확인하세요.");
+        return failure("패키지 검사 실패 · 파일 형식과 실행한 Python의 pip를 확인하세요.".into());
     };
     for line in &mut lines {
         *line = line
@@ -674,11 +740,15 @@ pub fn scan_deps(reqf: &Path, venv_py: &Path) -> DepScan {
             .replace("required ", "필요 ")
             .replace("unsupported", "확인 불가");
     }
-    let summary = if lines.is_empty() {
-        "검사할 패키지가 없습니다.".into()
+    let mut summary = if lines.is_empty() {
+        "검사할 패키지가 없습니다.".to_string()
     } else {
         format!("정상 {ok} / {}개", lines.len())
     };
+    // 폴백으로 venv 밖의 Python을 썼다면 어느 것으로 실행했는지 메시지에 명시한다.
+    if used_path_fallback {
+        summary.push_str(&format!(" · venv 대신 PATH의 Python ({}) 사용", py.display()));
+    }
     DepScan { summary, lines }
 }
 
