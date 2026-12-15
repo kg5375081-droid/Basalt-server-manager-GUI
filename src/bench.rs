@@ -1267,3 +1267,134 @@ pub fn hm(at: f64) -> String {
         secs % 60
     )
 }
+
+// ---------------- 복구 지점 영속화 (v1.3.0 P0-c) ----------------
+//
+// 마지막 정상 설정을 GUI 메모리에만 보관하면 앱을 다시 열면 사라졌다. 또한
+// 서로 다른 설치(D:\Basalt / D:\Basalt2)가 복구 지점을 공유하면 안 된다.
+// personal_dir()/recovery/<설치경로 키>.json 으로 설치별로 저장하고,
+// 확인된(실제로 모델 준비 완료된) 시점에만 갱신한다.
+
+/// 설치 경로 정규화(대소문자·트레일링 구분자 무시) → FNV-1a 64비트 16진 키.
+pub(crate) fn install_key(base: &Path) -> String {
+    let canon = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
+    let s = canon
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_lowercase();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// 복구 지점 파일 위치 (저장 루트 주입형) — 테스트는 임시 루트를 넘겨 실제
+/// 개인 폴더를 건드리지 않는다 (불간섭 원칙).
+fn recovery_file_in(root: &Path, base: &Path) -> PathBuf {
+    root.join("recovery")
+        .join(format!("{}.json", install_key(base)))
+}
+
+/// 테스트 전용: 해당 루트·설치의 복구 지점 파일 위치 (바이트 보존 검증용).
+#[cfg(test)]
+pub(crate) fn recovery_path_for_test(root: &Path, base: &Path) -> PathBuf {
+    recovery_file_in(root, base)
+}
+
+/// 복구 지점 저장 (임시 파일 후 원자적 교체).
+pub fn save_recovery(base: &Path, lg: &LastGood) -> Result<(), String> {
+    save_recovery_at(&crate::basalt::personal_dir(), base, lg)
+}
+
+/// `save_recovery`의 저장 루트 주입형 (테스트 전용 — 개인 폴더 불간섭).
+pub(crate) fn save_recovery_at(root: &Path, base: &Path, lg: &LastGood) -> Result<(), String> {
+    let file = recovery_file_in(root, base);
+    let dir = file.parent().ok_or("복구 폴더 경로를 얻을 수 없어요")?;
+    fs::create_dir_all(dir).map_err(|e| format!("복구 폴더 생성 실패: {e}"))?;
+    let body = json!({
+        "install": base.display().to_string(),
+        "confirmed_at": lg.at,
+        "why": lg.why,
+        "config": lg.value,
+    });
+    let tmp = dir.join(format!(".{}.{}.tmp", install_key(base), std::process::id()));
+    fs::write(&tmp, serde_json::to_vec_pretty(&body).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("복구 지점 쓰기 실패: {e}"))?;
+    fs::rename(&tmp, &file).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("복구 지점 저장 실패: {e}")
+    })
+}
+
+/// (rc2 P3카드) 예전 `load_recovery(base)` 단순 래퍼는 제거 — 규격 검증 없는
+/// 무검증 로딩 경로가 남으면 호출부가 언제든 또 우회할 수 있다. 로딩은
+/// `load_recovery_checked`(테스트용) / `load_recovery_report`(실경로·로그 고지)만 쓴다.
+
+/// 복구 지점 복원 + 규격 검증 (rc2 P3카드). 검증 순서: 해석 → 필수 필드(형식 포함)
+/// → 설정 구조(v2 수용 기준) → 설치 경로 일치. 실패하면 내용을 어떤 형태로도
+/// 반환하지 않는다 — 호출 측은 기존 설정을 그대로 두고 사유만 사용자에게 알린다.
+/// Ok(None)은 '파일 없음' 또는 '이 설치용이 아님'(손상이 아님)이다.
+pub(crate) fn load_recovery_checked(root: &Path, base: &Path) -> Result<Option<LastGood>, String> {
+    let file = recovery_file_in(root, base);
+    let raw = match fs::read(&file) {
+        Ok(r) => r,
+        Err(_) => return Ok(None), // 파일 없음 = 정상적인 무기록
+    };
+    // 손상된 파일은 복원을 거부하되 파일 자체는 지우지 않는다(사후 진단용 보존).
+    let body: Value = serde_json::from_slice(&raw).map_err(|e| {
+        format!("복구 파일이 손상되어 읽을 수 없어요 ({e}) — 복원을 거부하고 현재 설정을 그대로 둡니다.")
+    })?;
+    let bad = |f: &str| {
+        format!("복구 파일의 '{f}' 필드가 없거나 형식이 잘못됐어요 — 복원을 거부하고 현재 설정을 그대로 둡니다.")
+    };
+    if !body
+        .get("install")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err(bad("install"));
+    }
+    let at = body
+        .get("confirmed_at")
+        .and_then(Value::as_f64)
+        .filter(|t| t.is_finite() && *t >= 0.0)
+        .ok_or_else(|| bad("confirmed_at"))?;
+    let why = body.get("why").and_then(Value::as_str).ok_or_else(|| bad("why"))?;
+    let cfg = body.get("config").ok_or_else(|| bad("config"))?;
+    // 복구 지점으로 인정되는 설정 = 저장 경로(load_config)가 정상으로 읽는 설정.
+    // 기준을 공유해야 "정상 기록"이 복원 직전에 파손으로 뒤집히는 틈이 없다.
+    if !crate::basalt::valid_config_shape(cfg) {
+        return Err("복구 파일의 설정이 v2 구조 기준에 맞지 않아요 — 복원을 거부하고 현재 설정을 그대로 둡니다.".into());
+    }
+    // 키 충돌·수동 복사 방지: 두 경로가 실제로 해석될 때만 비교 (한쪽이라도
+    // 해석 불가면 '이 설치용'으로 인정하지 않는다 — 이전보다 보수적).
+    let same = match (
+        Path::new(body.get("install").and_then(Value::as_str).unwrap_or("")).canonicalize().ok(),
+        base.canonicalize().ok(),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    if !same {
+        return Ok(None);
+    }
+    Ok(Some(LastGood { value: cfg.clone(), at, why: why.to_owned() }))
+}
+
+/// `load_recovery`의 저장 루트 주입형 (테스트 전용 — 개인 폴더 불간섭).
+/// 거부 사유가 필요한 호출은 `load_recovery_checked`를 쓴다.
+#[cfg(test)]
+pub(crate) fn load_recovery_at(root: &Path, base: &Path) -> Option<LastGood> {
+    load_recovery_checked(root, base).ok().flatten()
+}
+
+/// (복구 지점, 거부 사유). 검증 실패는 None + 사유이며 기존 설정·복구 파일 모두
+/// 그대로 둔다. 생성자·설치 전환에서 사유를 로그로 남기기 위해 쓴다.
+pub fn load_recovery_report(base: &Path) -> (Option<LastGood>, Option<String>) {
+    match load_recovery_checked(&crate::basalt::personal_dir(), base) {
+        Ok(v) => (v, None),
+        Err(e) => (None, Some(e)),
+    }
+}

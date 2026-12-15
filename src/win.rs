@@ -54,6 +54,26 @@ extern "system" {
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
     fn CloseHandle(h: *mut c_void) -> i32;
     fn GetLogicalDrives() -> u32;
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+    fn Process32FirstW(snap: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+    fn Process32NextW(snap: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+}
+
+/// TlHelp32.h PROCESSENTRY32W (x64 레이아웃 — 필드를 지우면 안 됨)
+#[repr(C)]
+#[allow(dead_code)] // ABI 레이아웃 유지용: 읽지 않는 필드도 크기 확보가 필요
+struct ProcessEntry32W {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_process_id: u32,
+    _pad0: u32, // ULONG_PTR th32DefaultHeapID 정렬
+    th32_default_heap_id: usize,
+    th32_module_id: u32,
+    cnt_threads: u32,
+    th32_parent_process_id: u32,
+    pc_pri_class_base: i32,
+    dw_flags: u32,
+    sz_exe_file: [u16; 260],
 }
 
 #[link(name = "iphlpapi")]
@@ -116,6 +136,43 @@ pub fn memory() -> Option<(f64, f64)> {
 /// 지정 포트의 LISTEN 소켓을 가진 pid 하나
 pub fn listener_pid(port: u16) -> Option<u32> {
     checked_listener(port).ok().flatten()
+}
+
+/// pid → 조상 pid 사슬(자기 자신 포함, 최근→고조 순). 시작 pid가 프로세스
+/// 스냅샷에 없으면 None(= 신원 증명 불가). GUI가 직접 기동한 래퍼와 실제
+/// 리스너(래퍼의 자식·손자)의 혈연을 증명해, 같은 포트를 점유한 무관한
+/// 프로세스나 이전 시도 잔존을 걸러내는 데 쓴다(재검수 t_077b570a P0).
+pub fn proc_ancestors(pid: u32) -> Option<Vec<u32>> {
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    let mut table: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == (-1isize) as *mut c_void {
+            return None;
+        }
+        let mut e = std::mem::zeroed::<ProcessEntry32W>();
+        e.dw_size = size_of::<ProcessEntry32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut e);
+        while ok != 0 {
+            table.insert(e.th32_process_id, e.th32_parent_process_id);
+            e.dw_size = size_of::<ProcessEntry32W>() as u32;
+            ok = Process32NextW(snap, &mut e);
+        }
+        CloseHandle(snap);
+    }
+    if !table.contains_key(&pid) {
+        return None; // 시작 프로세스 자체가 안 보이면 증명 불가
+    }
+    let mut chain = Vec::new();
+    let mut cur = pid;
+    loop {
+        chain.push(cur);
+        match table.get(&cur) {
+            Some(&pp) if pp != 0 && !chain.contains(&pp) => cur = pp,
+            _ => break, // 시스템(pid 0) 도달 또는 이상 순환
+        }
+    }
+    Some(chain)
 }
 
 pub fn checked_listener(port: u16) -> Result<Option<u32>, String> {

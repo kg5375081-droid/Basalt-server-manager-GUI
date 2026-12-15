@@ -231,19 +231,8 @@ pub fn load_config(paths: &Paths) -> (Value, Option<String>) {
     match fs::read_to_string(&paths.config) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (empty, None),
         Err(e) => (empty, Some(format!("설정 읽기 실패: {e}"))),
-        Ok(t) => match serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')) {
-            Ok(v)
-                if v.get("version").is_none_or(|n| n == 2)
-                    && ["engine", "server"]
-                        .iter()
-                        .all(|k| v.get(*k).is_none_or(Value::is_object))
-                    && v.get("models").and_then(Value::as_array).is_some_and(|a| {
-                        a.iter()
-                            .all(|m| m["model"].as_str().is_some_and(|p| !p.trim().is_empty()))
-                    }) =>
-            {
-                (v, None)
-            }
+        Ok(t) => match crate::cfgjson::parse_json(&t) {
+            Ok(v) if valid_config_shape(&v) => (v, None),
             Ok(_) => (
                 empty,
                 Some("지원하지 않는 설정 구조입니다. v2 설정을 확인하세요.".into()),
@@ -251,6 +240,22 @@ pub fn load_config(paths: &Paths) -> (Value, Option<String>) {
             Err(e) => (empty, Some(format!("설정 해석 실패: {e}"))),
         },
     }
+}
+
+/// v2 설정 구조 수용 기준 (rc2 P3카드). `load_config`의 손상 판정, `restore_backup`의
+/// 백업 검증, 복구 지점(`bench::load_recovery_checked`) 검증이 같은 기준을 쓴다 —
+/// 기준이 하나여야 "정상 기록으로 인정된 설정"이 복원 직전에 파손으로 뒤집히는
+/// 틈이 생기지 않는다. (version은 2이거나 생략, engine/server는 있으면 객체,
+/// 모든 models[].model은 비공백 문자열 — 배열 자체가 없으면 거부.)
+pub fn valid_config_shape(v: &Value) -> bool {
+    v.get("version").is_none_or(|n| n == 2)
+        && ["engine", "server"]
+            .iter()
+            .all(|k| v.get(*k).is_none_or(Value::is_object))
+        && v.get("models").and_then(Value::as_array).is_some_and(|a| {
+            a.iter()
+                .all(|m| m["model"].as_str().is_some_and(|p| !p.trim().is_empty()))
+        })
 }
 
 // 설정 순서와 외부 모델 경로를 유지하고, 추가 파일만 뒤에 붙인다.
@@ -454,8 +459,10 @@ pub fn save_config(paths: &Paths, original: &Value, updated: &Value) -> Result<b
 /// 디스크의 설정 파일이 "파손" 상태인지 (실존하는데 JSON으로 파싱 안 됨).
 /// 없는 파일/읽기 실패는 파손으로 보지 않는다 (권한 문제 등은 다른 경로가 보고한다).
 pub fn is_corrupted(paths: &Paths) -> bool {
+    // v1.3.0 P0-b: 엔진은 문자열 밖 `//` 주석을 읽는다. 불러오기·파손 판정·복원은
+    // 같은 파서(cfgjson)를 써야 주석 있는 정상 파일이 파손으로 오분류되지 않는다.
     match fs::read_to_string(&paths.config) {
-        Ok(t) => serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).is_err(),
+        Ok(t) => crate::cfgjson::parse_json(&t).is_err(),
         Err(_) => false,
     }
 }
@@ -619,6 +626,21 @@ pub fn stop_server(paths: &Paths, host: &str, port: u16) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(100));
     }
     Err("서버 포트가 아직 사용 중입니다.".into())
+}
+
+/// GUI가 방금 기동한 자식 트리를 강제 정리(재검수 t_077b570a P0).
+/// 포트 대기 소진으로 기동 실패를 확정했을 때, 뒤늦게 포트를 열 좀비
+/// 서버가 다음 시도를 방해하지 않게 막는다. stop_server와 달리 신원
+/// 확인 없이 죽이지만, 대상은 반드시 이 GUI가 spawn한 pid(직계 자식)로
+/// 한정한다 — 남의 서버에는 절대 쓰지 말 것.
+pub fn kill_tree(pid: u32) -> Result<(), String> {
+    let out = run_hidden("taskkill.exe", ["/PID", &pid.to_string(), "/T", "/F"])
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
 }
 
 pub fn open_in_explorer(dir: &Path) {
@@ -917,20 +939,12 @@ pub fn restore_backup(paths: &Paths, current: &Value, backup: &Path) -> Result<(
         return Err("다른 곳에서 설정이 바뀌었습니다. '새로고침' 후 다시 시도해주세요.".into());
     }
     let text = fs::read_to_string(backup).map_err(|e| format!("백업 읽기 실패: {e}"))?;
-    let parsed: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+    let parsed: Value = crate::cfgjson::parse_json(&text)
         .map_err(|e| format!("백업이 손상되었습니다: {e}"))?;
-    if parsed.get("version").is_none_or(|n| n != 2)
-        || !["engine", "server"]
-            .iter()
-            .all(|k| parsed.get(*k).is_none_or(Value::is_object))
-        || !parsed
-            .get("models")
-            .and_then(Value::as_array)
-            .is_some_and(|a| {
-                a.iter()
-                    .all(|m| m["model"].as_str().is_some_and(|p| !p.trim().is_empty()))
-            })
-    {
+    // rc2 P3카드: 인라인 복제였던 구조 검증을 load_config와 같은 공용 기준으로 교체 —
+    // 백업이 "현재 설정으로 저장 가능한 형태"인지 보는 기준이 저장 경로와 어긋나면
+    // (예: version 생략 백업을 이쪽만 거부하던 틈) 복원 가능 여부가 화면과 달라진다.
+    if !valid_config_shape(&parsed) {
         return Err("백업이 지원하는 설정 구조(v2)가 아니에요.".into());
     }
     if paths.config.exists() {
@@ -943,8 +957,10 @@ pub fn restore_backup(paths: &Paths, current: &Value, backup: &Path) -> Result<(
     let tmp = paths
         .base
         .join(format!(".basalt_config.{}.tmp", std::process::id()));
-    let body = serde_json::to_string_pretty(&parsed).map_err(|e| e.to_string())?;
-    fs::write(&tmp, body.as_bytes()).map_err(|e| e.to_string())?;
+    // v1.3.0 P0-b: 원본 텍스트를 그대로 복원한다(재직렬화 금지) — 백업에 있던
+    // 주석과 키 순서가 그대로 살아남아야 엔진이 본래 파일을 다시 읽는다.
+    fs::write(&tmp, text.trim_start_matches('\u{feff}').as_bytes())
+        .map_err(|e| e.to_string())?;
     fs::rename(&tmp, &paths.config).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("복원 실패: {e}")

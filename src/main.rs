@@ -1,10 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// v1.3.0: 테스트 함수가 늘어난 빌드에서 #[test] 매크로 전개가 기본 128을 초과했다
+// (rc_tests.rs:3 재현). 빌드 안정성 목적 — 코드 구조와 무관한 컴파일러 스위치.
+#![recursion_limit = "4096"]
 
 mod basalt;
 mod bench;
+mod cfgjson;
 mod hw;
 mod presets;
+mod status;
 mod win;
+#[cfg(test)]
+mod rc_tests;
+#[cfg(test)]
+mod v13_tests;
+#[cfg(test)]
+mod rc2_tests;
 
 use basalt::*;
 use gpui::prelude::*;
@@ -12,6 +23,7 @@ use gpui::*;
 use presets::Preset;
 use serde_json::Value;
 use std::collections::VecDeque;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -31,6 +43,7 @@ const GREEN: u32 = 0x5fbf8c;
 const RED: u32 = 0xd9605f;
 const AMBER: u32 = 0xd9a15f;
 const PURPLE: u32 = 0xa78bfa;
+const BLUE: u32 = 0x61afef;
 
 fn col(hex: u32, a: f32) -> Hsla {
     Rgba {
@@ -44,16 +57,28 @@ fn col(hex: u32, a: f32) -> Hsla {
 
 // ---------------- 백그라운드 이벤트 ----------------
 enum Ev {
-    Status(String, String, Option<Value>),
+    Status(PollKey, Option<Value>),
+    /// `/slots` 판독 결과 (본문 성공 시 슬롯 목록, 실패 시 사유 문자열). 서버 상태와
+    /// 독립 채널이라 실패해도 자원·상태 표시는 유지된다.
+    Slots(PollKey, Result<Vec<status::Slot>, String>),
     Res(Option<f64>, Option<(f64, f64)>, Option<(f64, f64, f64)>),
     LogReset(Option<PathBuf>),
     LogAppend(Vec<String>),
-    Finished(Result<(), String>),
+    Finished(u64, Result<(), String>),
+    LaunchProof(u64, LaunchProof),
     Deps(String, Vec<String>),
     Hw(hw::Detect),
 }
 
+#[derive(Clone)]
+struct PollKey {
+    epoch: u64,
+    host: String,
+    port: String,
+}
+
 struct Shared {
+    poll_epoch: u64,
     paths: Paths,
     host: String,
     port: String,
@@ -62,20 +87,49 @@ struct Shared {
     wake: bool,
 }
 
+impl Shared {
+    fn poll_key(&self) -> PollKey {
+        PollKey { epoch: self.poll_epoch, host: self.host.clone(), port: self.port.clone() }
+    }
+
+    fn invalidate_polls(&mut self) {
+        self.poll_epoch = self.poll_epoch.wrapping_add(1);
+        self.wake = true;
+    }
+
+    fn accepts(&self, ev: &Ev, busy: bool) -> bool {
+        match ev {
+            Ev::Status(key, _) | Ev::Slots(key, _) => {
+                !busy && self.poll_epoch == key.epoch && self.host == key.host && self.port == key.port
+            }
+            _ => true,
+        }
+    }
+}
+
 fn spawn_workers(tx: Sender<Ev>, sh: Arc<Mutex<Shared>>, busy: Arc<AtomicBool>) {
     // 상태 폴링 (4초 / wake 즉시)
     {
         let (tx, sh, busy) = (tx.clone(), sh.clone(), busy.clone());
         thread::spawn(move || loop {
-            let (host, port) = {
-                let g = sh.lock().unwrap();
-                (g.host.clone(), g.port.clone())
-            };
-            let port_n = port.parse::<u16>().unwrap_or(0);
+            let key = sh.lock().unwrap().poll_key();
+            let port_n = key.port.parse::<u16>().unwrap_or(0);
             if !busy.load(Ordering::Relaxed) {
-                let snap = poll_status(&host, port_n);
-                if tx.send(Ev::Status(host, port, snap)).is_err() {
+                let snap = poll_status(&key.host, port_n);
+                let slots_ok = snap.is_some();
+                if tx.send(Ev::Status(key.clone(), snap)).is_err() {
                     return;
+                }
+                // 같은 주기에서 /slots를 추가 조회한다(새 폴링 루프 금지). 상태 조회가
+                // 실패한 라운드에는 슬롯도 묻지 않는다. 실패는 사유만 전달 — 상태·자원은 유지.
+                if slots_ok {
+                    let res = match basalt::http_get(&key.host, port_n, "/slots") {
+                        Some(body) => status::parse_slots(&body),
+                        None => Err("슬롯 정보를 가져오지 못했어요".to_owned()),
+                    };
+                    if tx.send(Ev::Slots(key, res)).is_err() {
+                        return;
+                    }
                 }
             }
             let until = Instant::now() + Duration::from_secs(4);
@@ -221,6 +275,304 @@ enum ConfirmKind {
     Start,
     Stop,
     Restart,
+    /// v1.3.0 P0-a: 주석 있는 설정을 편집 저장할 때 주석 손실 동의 (원본은 자동 백업)
+    SaveStrip,
+    /// v1.3.0 rc2 P0-a: 정상본(마지막 정상 설정) 복원이 주석 있는 현재 파일을 덮기 직전의 고지
+    RestoreStrip,
+}
+
+/// v1.3.0 rc2 P0-a: 주석 손실 동의는 "이 파일·이 내용·이 동작" 1회용 티켓.
+/// save_cfg 직전에만 소비되고, 내용 편집·설치 경로 변경·다른 동작이면 더 이상 맞지
+/// 않는다. 후보본처럼 세션 불리언(strip_ok)을 켜면 두 번째 저장부터 게이트가 영구히
+/// 꺼졌다(제안서 P0-1).
+#[derive(Clone, PartialEq)]
+struct StripTicket {
+    file: PathBuf,
+    content: Value,
+    action: u8, // 1=설정만 저장 2=저장+시작 3=저장+재시작
+}
+
+/// save_cfg의 주석 게이트 순수 판정 결과.
+enum SaveGate {
+    /// 주석 검사 불능(실존 파일 읽기 실패) — 저장을 중단한다 (rc2 P3카드).
+    Abort,
+    Proceed,
+    Ask,
+}
+
+/// 주석 게이트 판정(순수 함수 — 파일·내용·동작 바인딩).
+/// 티켓이 파일+내용+동작 모두 일치할 때만 Proceed(호출자가 소비). 그 외에는 내용이
+/// 바뀌고 디스크 사본에 주석이 있으면 Ask — 승인은 매번 새로 받는다.
+/// `probe_failed`는 "파일이 실존하는데 읽기 실패" — 주석 유무를 알 수 없어
+/// 그랜트가 있어도 Abort다(모르는 상태에 동의 이력으로 쓰는 건 후보본이 했던
+/// '검사 실패 = 주석 없음'과 같은 실수). 파일 없음은 probe_failed=false·raw=None
+/// 으로 통과한다 — 생성 저장이며 지울 주석이 없다.
+fn decide_save_gate(
+    grant: Option<&StripTicket>,
+    file: &Path,
+    action: u8,
+    updated: &Value,
+    original: &Value,
+    raw: Option<&str>,
+    probe_failed: bool,
+) -> SaveGate {
+    if probe_failed {
+        return SaveGate::Abort;
+    }
+    if grant.is_some_and(|g| g.file == file && g.content == *updated && g.action == action) {
+        return SaveGate::Proceed;
+    }
+    if updated != original && raw.is_some_and(|r| cfgjson::has_comments(r)) {
+        return SaveGate::Ask;
+    }
+    SaveGate::Proceed
+}
+
+/// 확인 모달 → save_cfg 동작 코드. 후보본은 시작·재시작 모두 2였고, 동의 후 재개 시
+/// 구별이 사라져 재시작이 Start로 재개됐다(포트 사용 중 실패). 왕복으로 고정한다.
+fn save_action_for(kind: &ConfirmKind) -> u8 {
+    match kind {
+        ConfirmKind::Stop => 0,
+        ConfirmKind::Restart => 3,
+        _ => 2,
+    }
+}
+
+/// 동의 후 재개할 확인 모달 (None = 모달 없이 바로 저장 재개 = 저장만).
+/// 회귀 고정: strip_resume_kind(save_action_for(Restart)) == Some(Restart).
+fn strip_resume_kind(action: u8) -> Option<ConfirmKind> {
+    match action {
+        2 => Some(ConfirmKind::Start),
+        3 => Some(ConfirmKind::Restart),
+        _ => None,
+    }
+}
+
+/// 정상본 복원이 현재 파일의 주석을 지우는지도 모르고 덮는지 (복원 전 고지 조건).
+/// - 파손 파일은 recover_corrupted가 `.broken-*`로 원문을 남기므로 조용한 손실이 아니다.
+/// - 복원 내용이 디스크(주석 제거 파싱)와 같으면 save_config가 쓰기를 건너뛴다 —
+///   지우지도 않으면서 경고만 띄우는 우회로를 막는다.
+fn restore_strip_warn(lg: &Value, corrupted: bool, disk: Option<&Value>, raw: Option<&str>) -> bool {
+    if corrupted {
+        return false;
+    }
+    disk.is_some_and(|d| d != lg) && raw.is_some_and(|r| cfgjson::has_comments(r))
+}
+
+// ---------------- 복구 지점 확정 바인딩 (v1.3.0 rc2 P0-2) ----------------
+//
+// 후보본(v1.3.0 초기)은 `pending_good`을 알맹이 없는 설정 Value 하나로 두고,
+// 호스트·포트만 맞는 Ready 응답이면 모델 확인 없이 복구 지점으로 확정했다.
+// 그 결과 ① 다른 모델이 Ready인데도 방금 저장한 설정이 '정상'으로 기록되고,
+// ② 설정에 없는 서버(이전 요청·무관한 응답)의 Ready가 확정을 트리거하며,
+// ③ 설치 경로 전환 후에도 대기 중이던 시도가 남을 수 있었다.
+// 아래 바인딩은 확정 자격을 "이 기동 시도가 · 이 설치에서 · 이 엔드포인트로 ·
+// 이 모델 이름으로 준비 완료"로 좁힌다. 자격 미달 응답은 기존 복구 지점을
+// 그대로 둔다(보존이 기본 — 어떤 경로로도 last_good를 건드리지 않는다).
+
+/// 대기 상한(초). 대형 모델 로딩을 감안해 넉넉히 잡되, 그 이후의 Ready는
+/// 더 이상 "방금 저장한 설정"의 증거가 아니므로 시도를 폐기한다.
+const GOOD_WAIT_TTL: f64 = 900.0;
+
+/// 이번 기동 시도가 관측한 리스너 신원 증거(재검수 t_077b570a P0).
+/// 기동 워커가 대상 포트의 리스너를 처음 관측한 순간에 각인한다:
+/// wrapper는 GUI가 spawn한 직계 자식(basalt.exe/pythonw 래퍼) pid,
+/// listener는 그 시점 포트를 듣는 pid. basalt.exe는 Python 래퍼이고
+/// 실제 엔진은 그 자손으로 떠서 래퍼와 리스너가 다른 게 정상 — 확정
+/// 시점에 현재 리스너를 래퍼 혈연과 재대조해 '이전 시도 서버의 지연
+/// 응답'과 '다른 프로세스의 같은 포트·모델 점유'를 걸러낸다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LaunchProof {
+    wrapper: u32,
+    listener: u32,
+}
+
+/// 저장·기동 시점의 맥락에 묶인 1회용 대기 티켓 (P0-1의 StripTicket와 같은 규약).
+#[derive(Clone)]
+struct PendingGood {
+    attempt: u64,           // 기동 시도 식별자 (로그 추적용 — 새 시도가 이 슬롯을 대체)
+    base: PathBuf,          // 저장 시점의 설치 경로
+    host: String,
+    port: String,
+    cfg: Value,             // 방금 저장한 설정 (확정 시 그대로 복구 지점이 됨)
+    expects: Vec<String>,   // 기대 모델 이름(정규화): 별칭·파일명·stem 전부
+    set_at: f64,
+    /// 이번 시도가 관측한 리스너 신원. 미각인(=None) 동안에는 확정 금지 —
+    /// 신원 증명이 안 되면 복구 지점을 갱신하지 않는다(재검수 t_077b570a)
+    launch: Option<LaunchProof>,
+    warned: bool,           // 같은 사유 로그를 4초마다 반복하지 않기 위한 플래그
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GoodVerdict {
+    Confirm,     // 설치·엔드포인트·모델·리스너 신원 전부 일치 — 확정 자격 있음
+    Ignore,      // 무관한 엔드포인트의 응답 — 대기도 건드리지 않는다
+    KeepWaiting, // Ready지만 모델이 기대와 다름(또는 미보고) — 대기 유지·기존 보존
+    Unproven,    // 모델은 일치하나 리스너 신원을 증명 못 함 — 확정 금지·대기 유지
+    Foreign,     // 응답 포트의 현재 리스너가 이번 시도가 세운 프로세스가 아님
+    Drop,        // 타임아웃 또는 설치 전환 — 시도 폐기·기존 보존
+}
+
+/// 별칭은 경로나 파일명이 아니다. 확장자를 생략한 이름은 설정 파일 경로에서만 만든다.
+fn expected_models(cfg: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut add = |name: &str| {
+        let n = name.trim().to_lowercase();
+        if !n.is_empty() && !out.contains(&n) {
+            out.push(n);
+        }
+    };
+    if let Some(models) = cfg.get("models").and_then(Value::as_array) {
+        for entry in models {
+            if let Some(alias) = entry.get("alias").and_then(Value::as_str) {
+                add(alias);
+            }
+            if let Some(path) = entry.get("model").and_then(Value::as_str) {
+                let file = path.trim().rsplit(['/', '\\']).next().unwrap_or("").to_lowercase();
+                add(&file);
+                if let Some(stem) = file.strip_suffix(".basalt").or_else(|| file.strip_suffix(".gguf")) {
+                    add(stem);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Ready 응답이 대기 중인 시도의 복구 지점 확정 자격을 순수 판정한다.
+/// 판정 외 어떤 상태도 바꾸지 않는다 — 보존(기본)과 갱신(Confirm 허용 시)의
+/// 분리는 호출자 몫이다.
+fn judge_good(
+    pg: &PendingGood,
+    now: f64,
+    cur_base: &Path,
+    ev_host: &str,
+    ev_port: &str,
+    ev_model: &str,
+    cur_listener: Option<u32>,
+    lineage_ok: bool,
+) -> GoodVerdict {
+    if now - pg.set_at > GOOD_WAIT_TTL {
+        return GoodVerdict::Drop;
+    }
+    if cur_base != pg.base {
+        return GoodVerdict::Drop;
+    }
+    if ev_host.trim() != pg.host.trim() || ev_port.trim() != pg.port.trim() {
+        return GoodVerdict::Ignore;
+    }
+    let base = ev_model.trim().to_lowercase();
+    if base.is_empty() {
+        // 모델 이름을 보고하지 않는 응답으로는 '기대 모델로 준비됨'을
+        // 증명할 수 없다 — 확정 근거 없음으로 대기를 유지한다.
+        return GoodVerdict::KeepWaiting;
+    }
+    if pg.expects.contains(&base) {
+        // 재검수(t_077b570a) P0: 모델이 일치해도 '누가 답했는지'가 증명되지
+        // 않으면 확정하지 않는다 — 이전 시도 서버의 지연 응답이나 다른
+        // 프로세스의 같은 포트·모델 점유를 걸러낸다. 증거는 이번 시도
+        // 워커가 각인한 LaunchProof(래퍼 pid + 관측 리스너 pid)와, 확정
+        // 시점의 현재 리스너 대조 + 래퍼→리스너 혈연 확인(lineage_ok).
+        let Some(pr) = pg.launch else {
+            return GoodVerdict::Unproven; // 이번 시도의 리스너가 아직 관측되지 않음
+        };
+        match cur_listener {
+            None => GoodVerdict::Unproven, // 현재 점유자 조회 불가 — 증명 없이는 금지
+            Some(l) if l != pr.listener => GoodVerdict::Foreign,
+            Some(_) if !lineage_ok => GoodVerdict::Unproven,
+            Some(_) => GoodVerdict::Confirm,
+        }
+    } else {
+        GoodVerdict::KeepWaiting
+    }
+}
+
+/// 포트 대기 루프의 1회 판정 (순수 — 프로세스 없이 테스트 가능).
+/// 우선순위는 기존 동작을 유지한다: 자식 종료가 관측되면 리스너가 보여도
+/// 실패로 본다(죽은 래퍼 시도의 '열린 포트'는 우리 서버의 증거가 아니다).
+#[derive(Debug, PartialEq, Eq)]
+enum PortWait {
+    Opened(u32),
+    Failed(String),
+    Wait,
+}
+
+fn decide_port_wait(
+    child_exit: Option<&str>,
+    observed: Option<u32>,
+    port: u16,
+    budget_left: bool,
+) -> PortWait {
+    if let Some(code) = child_exit {
+        return PortWait::Failed(format!(
+            "서버가 시작 중 종료되었습니다 ({code}). 로그를 확인하세요."
+        ));
+    }
+    if let Some(pid) = observed {
+        return PortWait::Opened(pid);
+    }
+    if budget_left {
+        return PortWait::Wait;
+    }
+    // 재검수(t_077b570a) P0: 소진은 Ok가 아니라 명시적 실패다. 모델 로딩은
+    // 포트가 열린 뒤 /status의 Loading 단계로 관측되므로(로딩 중에도 서버는
+    // 수신 중), 포트 미개방은 '느린 로딩'이 아니라 서버가 수신을 시작하지
+    // 못한 것 — 실패로 확정하고 복구 후보를 폐기한다.
+    PortWait::Failed(format!(
+        "서버가 약 30초 동안 수신 포트({port})를 열지 않아 기동 실패로 처리합니다. 로그를 확인하세요."
+    ))
+}
+
+/// 워커 통지 수용 판정 (순수): 통지 id가 현재 활성 시도와 맞아야 반영된다.
+/// 이전 세대 워커의 지연 통지가 현재 상태(busy·티켓)를 덮는 것을 막는다.
+fn accept_worker_event(id: u64, active: u64) -> bool {
+    id == active
+}
+
+/// 리스너 신원 각인 (순수 변형): 대기 티켓이 정확히 이 시도의 것일 때만
+/// 증거를 채운다. 세대 교체 후 도착한 구 워커 통지는 false로 폐기된다.
+fn stamp_launch(pg: &mut Option<PendingGood>, id: u64, proof: LaunchProof) -> bool {
+    match pg {
+        Some(p) if p.attempt == id => {
+            p.launch = Some(proof);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 기동 실패(Err) 통지 때 대기 티켓을 폐기할지 판정 (순수): 정확히 이
+/// 시도의 티켓일 때만. 다른 세대의 지연 Err가 새 티켓을 죽이지 못한다.
+fn finished_clears_ticket(pg: &Option<PendingGood>, id: u64, ok: bool) -> bool {
+    !ok && pg.as_ref().is_some_and(|p| p.attempt == id)
+}
+
+/// rc2 P1-1 재검증(t_82e8768c): 연결 대상이 바뀔 때(연결 해제·모델 전환·호스트
+/// 변경·재기동) 구 세션 상태를 한 곳에서 함께 비운다. load_trace/load_prog/
+/// load_started/slots/slots_err는 반드시 묶음으로 초기화해야 한다 — 하나라도
+/// 남으면 이전 서버 세션의 '경과 시간'이나 슬롯 유령이 이어진다(후보본은
+/// watch_key 경로에서 load_started를, 해제 경로에서 load_started/slots를 남겼다).
+/// gpu/cpu 추이는 로컬 자원 측정의 이력이라 세션 상태가 아니다 — 감시 대상
+/// (host:port|모델)이 바뀔 때만 지우고 연결 해제에서는 유지하므로 별도 플래그.
+fn purge_session_state(
+    load_trace: &mut status::LoadTrace,
+    load_prog: &mut Option<(f64, Option<f64>)>,
+    load_started: &mut f64,
+    slots: &mut Vec<status::Slot>,
+    slots_err: &mut Option<String>,
+    gpu_trend: &mut status::Trend,
+    cpu_trend: &mut status::Trend,
+    clear_trends: bool,
+) {
+    load_trace.reset();
+    *load_prog = None;
+    *load_started = 0.0;
+    slots.clear();
+    *slots_err = None;
+    if clear_trends {
+        gpu_trend.reset();
+        cpu_trend.reset();
+    }
 }
 
 #[derive(Clone)]
@@ -237,6 +589,8 @@ enum Modal {
     // v1.2 3단계: 측정·최적화·복구 확인 모달
     Optimize { sugg: Vec<bench::Suggestion> },
     LastGoodRestore,
+    // v1.3.0: GUI 백업을 보관함으로 이동하기 전 확인 (자동 삭제 없음)
+    Archive { idx: usize },
 }
 
 pub struct Dash {
@@ -326,8 +680,31 @@ pub struct Dash {
     bench_hist: Vec<bench::Entry>,
     brx: Receiver<bench::Event>,
     btx: Sender<bench::Event>,
-    pending_good: Option<Value>, // 방금 저장·기동한 설정 (서버 응답 시 last_good로 확정)
+    pending_good: Option<PendingGood>, // 방금 저장·기동한 설정의 대기 티켓 (응답 검증 후 확정)
+    good_attempt: u64,                 // 기동 시도 식별자 카운터 (P0-2)
+    active_attempt: u64,               // 가장 최근 의뢰한 워커 세대 — 통지 대조용 (t_077b570a)
     last_good: Option<bench::LastGood>, // 마지막 정상 설정 (복귀 지점)
+    // ---- v1.3.0: 서버 현황 · 진단 · 백업 관리 ----
+    snap: Option<status::Snap>,        // /v1/status 해석 결과 (단계·자원·속도)
+    last_ok_at: f64,                   // 마지막 상태 갱신 시각 (0 = 아직 없음)
+    slots: Vec<status::Slot>,          // /slots 슬롯별 컨텍스트 (합산 표시 금지)
+    slots_err: Option<String>,         // /slots 실패 사유 (상태·자원 표시는 유지)
+    gpu_trend: status::Trend,          // 최근 60초 GPU 사용률 (메모리 전용)
+    cpu_trend: status::Trend,          // 최근 60초 CPU 사용률
+    load_trace: status::LoadTrace,     // 로딩 진행률 표본 (속도·잔여 계산용)
+    load_prog: Option<(f64, Option<f64>)>, // (퍼센트, 예상 잔여 초)
+    load_started: f64,                 // 로딩 진입 시각 (0이 아니면 로딩 중)
+    watch_key: String,                 // 엔드포인트+모델 키 — 바뀌면 그래프·경고 초기화
+    diag_open: bool,                   // 상세 진단 펼침
+    // v1.3.0 rc2 P0-a: 주석 손실 동의는 1회용 티켓(파일·내용·동작 바인딩). 후보본의 세션
+    // 불리언은 두 번째 저장부터 게이트를 영구히 꺼뜨렸고(제안서 P0-1), 취소·실패·경로
+    // 변경에서 폐기돼야 한다.
+    strip_pending: Option<StripTicket>, // 동의 대기 중 — SaveStrip 모달에 제시된 티켓
+    strip_grant: Option<StripTicket>,  // 동의 완료 — 다음 1회 저장에서만 소비
+    bak_a: Option<usize>,              // 백업 비교 선택 A
+    bak_b: Option<usize>,              // 백업 비교 선택 B
+    kept_note: Option<String>,         // 보관함 이동 결과 안내
+    bak_all: bool,                     // 백업 목록 '전체 보기' 펼침 상태
 }
 
 impl Dash {
@@ -394,6 +771,13 @@ impl Dash {
         if let Some(n) = note {
             logs.push_back(format!("[GUI] {n}"));
         }
+        // v1.3.0 rc2 P3카드: 복구 지점도 규격 검증 후 불러온다. 손상·비-v2 파일은
+        // 사유와 함께 거부한다 — 기존 설정도 복구 파일도 그대로 두며, 후보본처럼
+        // 조용히 무시하면 사용자는 '마지막 정상 복원'이 왜 없는지 알 방법이 없다.
+        let (last_good0, rec_reject) = bench::load_recovery_report(&base_path);
+        if let Some(e) = &rec_reject {
+            logs.push_back(format!("[GUI] {e}"));
+        }
         let rows = build_rows(&paths, &cfg);
         // v1.2: 내장 카탈로그 + 개인 프리셋 (모두 데이터로만 로드; 손상 항목은 로그로 남긴다)
         let (catalog, mut preset_warns) = presets::parse_catalog(presets::CATALOG_JSON);
@@ -406,6 +790,7 @@ impl Dash {
         let favorites = store.favorites;
         let (tx, rx) = channel();
         let shared = Arc::new(Mutex::new(Shared {
+            poll_epoch: 0,
             paths: paths.clone(),
             host: srv
                 .get("host")
@@ -536,7 +921,28 @@ impl Dash {
             brx,
             btx,
             pending_good: None,
-            last_good: None,
+            good_attempt: 0,
+            active_attempt: 0,
+            // v1.3.0 P0-c/rc2 P3카드: 설치 경로별 복구 지점을 디스크에서 복원 (재실행 후에도
+            // 유지). 규격 검증 실패는 None + 로그 사유 (위 logs에서 이미 고지됨).
+            last_good: last_good0,
+            snap: None,
+            last_ok_at: 0.0,
+            slots: Vec::new(),
+            slots_err: None,
+            gpu_trend: status::Trend::default(),
+            cpu_trend: status::Trend::default(),
+            load_trace: status::LoadTrace::default(),
+            load_prog: None,
+            load_started: 0.0,
+            watch_key: String::new(),
+            diag_open: false,
+            strip_pending: None,
+            strip_grant: None,
+            bak_a: None,
+            bak_b: None,
+            kept_note: None,
+            bak_all: false,
         }
     }
 
@@ -563,12 +969,16 @@ impl Dash {
     }
 
     fn set_busy(&mut self, b: bool, msg: &str) {
+        let mut g = self.shared.lock().unwrap();
+        // 완료 시점에 세대를 바꿔 재시작 직전·도중 요청을 모두 무효화한다.
+        if !b {
+            g.invalidate_polls();
+        }
         self.busy = b;
         self.busy_flag.store(b, Ordering::Relaxed);
         if !msg.is_empty() {
             self.status_label = msg.to_string();
         }
-        let mut g = self.shared.lock().unwrap();
         g.wake = true;
     }
 
@@ -694,6 +1104,7 @@ impl Dash {
         let eng = cfg.get("engine").cloned().unwrap_or(serde_json::json!({}));
         {
             let mut g = self.shared.lock().unwrap();
+            g.invalidate_polls();
             g.paths = paths.clone();
             g.host = srv
                 .get("host")
@@ -726,7 +1137,22 @@ impl Dash {
         self.deps_lines.clear();
         self.deps_msg = "설치 경로 변경됨 · 다시 검사하세요.".into();
         self.pending_good = None;
-        self.last_good = None;
+        // v1.3.0 rc2 P0-2: 설치를 옮기면 이전 설치의 복구 지점을 끌고 다니지 않는다.
+        // 대신 새 설치의 복구 지점을 디스크에서 다시 읽는다 — A→B→A로 되돌아오면
+        // A에서 확인됐던 정상본이 재실행 없이도 되살아난다 (없으면 None).
+        // rc2 P3카드: 검증 후 로드 — 거부되면 사유를 로그에 남기고 기존 설정은 그대로다.
+        let (lg, reject) = bench::load_recovery_report(&paths.base);
+        self.last_good = lg;
+        if let Some(lg) = &self.last_good {
+            self.push_log(&format!("[GUI] 이 설치의 복구 지점 불러옴 · {}", lg.stamp()));
+        }
+        if let Some(e) = reject {
+            self.push_log(&format!("[GUI] {e}"));
+        }
+        // v1.3.0 rc2 P0-a: 설치가 바뀌면 주석 동의는 무효 — 이전 설치에 대한 동의가 새
+        // 설치의 주석 파일을 덮는 데 쓰여선 안 된다(제안서 '다른 설치' 수용 기준).
+        self.strip_pending = None;
+        self.strip_grant = None;
         self.bench_model = 0;
         self.p_target = 0;
         self.was_up = None;
@@ -749,7 +1175,7 @@ impl Dash {
         true
     }
 
-    fn save_cfg(&mut self) -> Result<bool, String> {
+    fn save_cfg(&mut self, action: u8) -> Result<bool, String> {
         let paths = self.paths();
         if !is_basalt_root(&paths.base)
             || Path::new(self.base.trim().trim_matches('"')) != paths.base
@@ -757,6 +1183,49 @@ impl Dash {
             return Err("먼저 Basalt 설치 경로를 확인하고 적용하세요.".into());
         }
         let updated = edited_config(&self.cfg, &self.rows, &self.form())?;
+        // v1.3.0 P0-a/rc2: 원본에 `//` 주석이 있고 실제로 바꿀 내용이 있으면 저장 전
+        // 동의를 받는다. 동의는 이 파일·이 내용·이 동작 1회뿐 — 취소·실패·경로 변경에서
+        // 티켓이 폐기되므로 두 번째 저장·다른 설치는 매번 다시 동의받는다(P0-1 회귀 방지).
+        // 동의하면 저장 직전 원본(주석 포함)이 백업된 뒤 저장된다(save_config가 무조건 백업).
+        // v1.3.0 rc2 P3카드: 주석 검사 실패는 저장 중단. 실존 파일의 읽기 실패
+        // (잠금·권한)는 주석 유무를 판단할 근거 자체가 없다. 없는 파일(NotFound)만
+        // '주석 없음'으로 본다 — 생성 저장 경로이며 지울 주석이 없다.
+        let raw_res = fs::read_to_string(&paths.config);
+        let probe_failed = raw_res
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.kind() != std::io::ErrorKind::NotFound);
+        let raw = raw_res.ok();
+        match decide_save_gate(
+            self.strip_grant.as_ref(),
+            &paths.config,
+            action,
+            &updated,
+            &self.original,
+            raw.as_deref(),
+            probe_failed,
+        ) {
+            SaveGate::Abort => {
+                return Err("설정 파일을 읽을 수 없어 주석 검사를 할 수 없습니다 — 저장을 중단합니다 (원본은 그대로예요).".into())
+            }
+            SaveGate::Ask => {
+                self.strip_pending = Some(StripTicket {
+                    file: paths.config.clone(),
+                    content: updated.clone(),
+                    action,
+                });
+                self.strip_grant = None;
+                self.modal = Some(Modal::Confirm {
+                    kind: ConfirmKind::SaveStrip,
+                });
+                return Ok(false);
+            }
+            SaveGate::Proceed => {
+                // 1회용 티켓을 여기서 소비(취소 후 남은 낡은 티켓도 함께 폐기). 여기서
+                // 소비된 뒤 저장이 실패하면 다음 저장은 다시 동의받는다.
+                self.strip_grant = None;
+            }
+        }
         let changed = save_config(&paths, &self.original, &updated)?;
         self.original = updated.clone();
         self.cfg = updated;
@@ -772,13 +1241,17 @@ impl Dash {
         let mut g = self.shared.lock().unwrap();
         g.host = g_host(&self.original["server"]);
         g.port = g_num(&self.original["server"], "port", "8080");
-        g.wake = true;
+        g.invalidate_polls();
     }
 
     fn do_save_only(&mut self) {
-        match self.save_cfg() {
+        match self.save_cfg(1) {
             Ok(true) => self.push_log("[GUI] 설정 저장 완료 · 다음 서버 시작 시 적용됩니다."),
-            Ok(false) => self.push_log("[GUI] 변경된 설정이 없습니다."),
+            Ok(false) => {
+                if self.modal.is_none() {
+                    self.push_log("[GUI] 변경된 설정이 없습니다.")
+                }
+            }
             Err(text) => self.modal = Some(Modal::Note { text }),
         }
     }
@@ -797,6 +1270,27 @@ impl Dash {
             });
             return;
         }
+        // v1.3.0 P0-a/rc2: 주석 손실 동의 → 대기 중 티켓을 1회용 그랜트로 바꾸고 "원래
+        // 동작"으로 재개한다(시작=Start, 재시작=Restart, 저장만=즉시 저장). 후보본처럼
+        // 무조건 Start로 재개하면 재시작이 서버를 세우지 않는 시작이 되어 포트 충돌이 난다.
+        // (이 분기는 시작/중지 판정보다 먼저 처리해야 재시작 오작동이 없다.)
+        if matches!(kind, ConfirmKind::SaveStrip) {
+            if let Some(t) = self.strip_pending.take() {
+                self.strip_grant = Some(t.clone());
+                match strip_resume_kind(t.action) {
+                    Some(k) => self.modal = Some(Modal::Confirm { kind: k }),
+                    None => self.do_save_only(),
+                }
+            }
+            return;
+        }
+        // v1.3.0 rc2 P0-a: 복원 전 주석 고지의 동의 — 그랜트를 남기지 않고 이번 복원만
+        // 바로 실행한다(복원 자체가 단일 동작이라 확인과 실행이 한 쌍).
+        if matches!(kind, ConfirmKind::RestoreStrip) {
+            let paths = self.paths();
+            self.do_restore_last_good(&paths);
+            return;
+        }
         let (host, port, paths) = {
             let g = self.shared.lock().unwrap();
             (
@@ -808,12 +1302,42 @@ impl Dash {
         let start = !matches!(kind, ConfirmKind::Stop);
         let stop = !matches!(kind, ConfirmKind::Start);
         if start {
-            if let Err(text) = self.save_cfg() {
+            // v1.3.0 rc2 P0-a: 시작(2)과 재시작(3)을 구분해 저장 — 동의 후 재개할 동작을
+            // 티켓에 남기려면 이 구분이 저장 시점에 있어야 한다.
+            if let Err(text) = self.save_cfg(save_action_for(&kind)) {
                 self.modal = Some(Modal::Note { text });
                 return;
             }
-            // 방금 저장한 설정 — 서버가 실제로 응답하면 '마지막 정상 설정'으로 확정된다.
-            self.pending_good = Some(self.cfg.clone());
+            // 주석 동의 게이트에서 중단됐으면 시작하지 않는다 (모달이 SaveStrip으로 대기)
+            if matches!(
+                self.modal,
+                Some(Modal::Confirm {
+                    kind: ConfirmKind::SaveStrip
+                })
+            ) {
+                return;
+            }
+            // 방금 저장한 설정 — 이 시도 식별자·설치 경로·엔드포인트·기대 모델로
+            // 준비 완료가 확인돼야 '마지막 정상 설정'으로 확정된다 (P0-2).
+        }
+        // 재검수(t_077b570a): attempt는 워커 통지(Finished/LaunchProof)에도
+        // 실리는 1회용 식별자 — 시작·중지 전체에서 증가시켜 통지 세대 대조와
+        // 티켓 바인딩에 쓴다.
+        self.good_attempt += 1;
+        self.active_attempt = self.good_attempt;
+        let attempt = self.good_attempt;
+        if start {
+            self.pending_good = Some(PendingGood {
+                attempt,
+                base: paths.base.clone(),
+                host: self.host.clone(),
+                port: self.port.clone(),
+                cfg: self.cfg.clone(),
+                expects: expected_models(&self.cfg),
+                set_at: win::now_unix(),
+                launch: None,
+                warned: false,
+            });
         } else {
             self.pending_good = None;
         }
@@ -824,6 +1348,9 @@ impl Dash {
                 ConfirmKind::Start => "시작 중…",
                 ConfirmKind::Stop => "중지 중…",
                 ConfirmKind::Restart => "재시작 중…",
+                // SaveStrip/RestoreStrip은 위에서 반환되어 여기 도달하지 않지만 매치 완전성용
+                ConfirmKind::SaveStrip => "",
+                ConfirmKind::RestoreStrip => "",
             },
         );
         let tx = self.tx.clone();
@@ -844,22 +1371,48 @@ impl Dash {
                     g.log_pos = 0;
                     let _ = tx.send(Ev::LogReset(Some(lp)));
                     drop(g);
-                    // 모델 준비 중 중복 시작을 막고, 일찍 종료된 경우 실제 실패를 알린다.
-                    for _ in 0..120 {
-                        if let Ok(Some(status)) = child.try_wait() {
-                            return Err(format!(
-                                "서버가 시작 중 종료되었습니다 ({status}). 로그를 확인하세요."
-                            ));
+                    // 재검수(t_077b570a) P0: 이 대기 루프의 목적은 '포트 리스너
+                    // 관측' 하나다. 모델 로딩은 포트가 열린 뒤 /status의 Loading
+                    // 단계로 관측되므로(로딩 중에도 서버는 수신 중) 이 루프가
+                    // 느린 로딩을 실패로 몰지 않는다. 반대로 소진은 포트
+                    // 미개방 = 기동 실패다 — 예전처럼 Ok로 끝나면 실패한 기동이
+                    // 복구 대기 티켓에 '성공'으로 남았다. 이제 소진은 명시적
+                    // 실패로 끝내고(자식 정리) 티켓은 Finished(Err) 경로에서
+                    // 폐기된다(복구 지점 미갱신).
+                    let mut observed: Option<u32> = None;
+                    for i in 0..120u64 {
+                        let exit = child.try_wait().ok().flatten().map(|s| s.to_string());
+                        if let Ok(Some(pid)) = win::checked_listener(new_port) {
+                            observed = Some(pid);
                         }
-                        if win::listener_pid(new_port).is_some() {
-                            break;
+                        match decide_port_wait(exit.as_deref(), observed, new_port, i + 1 < 120) {
+                            PortWait::Wait => thread::sleep(Duration::from_millis(250)),
+                            PortWait::Opened(pid) => {
+                                let _ = tx.send(Ev::LaunchProof(
+                                    attempt,
+                                    LaunchProof { wrapper: child.id(), listener: pid },
+                                ));
+                                break;
+                            }
+                            PortWait::Failed(msg) => {
+                                if exit.is_none() {
+                                    // 뒤늦게 포트를 열 좀비 서버가 다음 시도를
+                                    // 막지 못하게, 이번에는 내가 기동한 것만
+                                    // 정리한다(남의 서버에는 손대지 않는다).
+                                    if kill_tree(child.id()).is_err() {
+                                        return Err(format!(
+                                            "{msg} (참고: 시도한 프로세스 정리에도 실패했습니다 — 수동 확인이 필요합니다)"
+                                        ));
+                                    }
+                                }
+                                return Err(msg);
+                            }
                         }
-                        thread::sleep(Duration::from_millis(250));
                     }
                 }
                 Ok(())
             })();
-            let _ = tx.send(Ev::Finished(result));
+            let _ = tx.send(Ev::Finished(attempt, result));
         });
     }
 
@@ -1235,7 +1788,18 @@ impl Dash {
             return;
         }
         self.backups = b;
+        self.reset_restore_view();
         self.modal = Some(Modal::Restore { sel: 0 });
+    }
+
+    /// rc2 P1-2 재검증: 복원 모달의 보조 상태를 한 곳에서 초기화한다. 닫기(버튼/Esc)
+    /// 이후 A/B 마크·'전체 보기'·보관 안내가 다음 열림까지 남으면 이전 결과가
+    /// 현재 결과처럼 보인다(스킬 규약: 이벤트 후 상태 초기화).
+    fn reset_restore_view(&mut self) {
+        self.bak_a = None;
+        self.bak_b = None;
+        self.bak_all = false;
+        self.kept_note = None;
     }
 
     fn restore_now(&mut self, sel: usize) {
@@ -1266,6 +1830,39 @@ impl Dash {
             }
             Err(e) => self.modal = Some(Modal::Note { text: e }),
         }
+    }
+
+    /// v1.3.0: GUI 백업을 보관함(personal_dir()/kept)으로 이동한다. 삭제는 하지 않는다.
+    fn archive_now(&mut self, idx: usize) {
+        let Some(bpath) = self.backups.get(idx).cloned() else {
+            self.modal = Some(Modal::Restore { sel: 0 });
+            return;
+        };
+        let name = bpath
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let kept = basalt::personal_dir().join("kept");
+        let paths = self.paths();
+        self.kept_note = match move_to_kept(&kept, &bpath) {
+            Ok(()) => {
+                self.push_log(&format!("[GUI] 백업 보관함 이동: {name}"));
+                Some(format!("보관함으로 옮겼어요: {}", kept.display()))
+            }
+            Err(e) => Some(format!("{e} — 원본 백업은 그대로 두었어요.")),
+        };
+        self.backups = list_backups(&paths);
+        self.bak_a = None;
+        self.bak_b = None;
+        // rc2 P1-2카드: 선택 상태를 0으로 초기화하지 않는다. 목록이 하나 줄었으니
+        // 조작 지점 근처의 유효 인덱스로 커서를 남긴다.
+        let sel = if self.backups.is_empty() {
+            0
+        } else {
+            idx.min(self.backups.len() - 1)
+        };
+        self.modal = Some(Modal::Restore { sel });
     }
 
     // ---------------- v1.2 3단계: 로컬 측정 · 자동 최적화 · 복구 ----------------
@@ -1390,6 +1987,9 @@ impl Dash {
     /// '마지막 정상 설정' 복귀. 정상 경로는 save_config(외부 변경 감지 + 자동 백업)를 타고,
     /// 디스크 파일이 파손돼 save_config가 원천 거절되는 상황에서는 recover_corrupted로
     /// 긴급 복귀한다(파손 파일은 .broken-...로 보존, 삭제 없음).
+    /// v1.3.0 rc2 P0-a: 복원 게이트. 후보본은 파손 여부만 갈랐을 뿐, 주석 있는 현재 파일을
+    /// 재직렬화 내용으로 무고지 덮어 저장 동의 게이트를 우회했다. 지금은 파일이 주석 있는
+    /// 정상본이고 복원이 실제로 내용을 바꿀 때만 고지 모달을 먼저 띄운다(동의 → 실행).
     fn restore_last_good(&mut self) {
         let Some(lg) = self.last_good.clone() else {
             self.modal = None;
@@ -1397,10 +1997,31 @@ impl Dash {
         };
         self.modal = None;
         let paths = self.paths();
-        let res = if basalt::is_corrupted(&paths) {
-            basalt::recover_corrupted(&paths, &lg.value).map(Some)
+        let raw = fs::read_to_string(&paths.config).ok();
+        let (disk, derr) = load_config(&paths);
+        if restore_strip_warn(
+            &lg.value,
+            basalt::is_corrupted(&paths),
+            derr.is_none().then_some(&disk),
+            raw.as_deref(),
+        ) {
+            self.modal = Some(Modal::Confirm {
+                kind: ConfirmKind::RestoreStrip,
+            });
+            return;
+        }
+        self.do_restore_last_good(&paths);
+    }
+
+    /// 고지(또는 고지 불필요 판정)를 통과한 뒤의 실제 복원.
+    fn do_restore_last_good(&mut self, paths: &Paths) {
+        let Some(lg) = self.last_good.clone() else {
+            return;
+        };
+        let res = if basalt::is_corrupted(paths) {
+            basalt::recover_corrupted(paths, &lg.value).map(Some)
         } else {
-            save_config(&paths, &self.original, &lg.value).map(|_| None)
+            save_config(paths, &self.original, &lg.value).map(|_| None)
         };
         match res {
             Ok(kept) => {
@@ -1577,6 +2198,17 @@ impl Dash {
         // Esc는 항상 최우선: 모달 닫기 → 포커스 해제
         if ks.key == "escape" {
             if self.modal.is_some() {
+                // v1.3.0 rc2 P0-a: 확인 모달 취소는 대기/발급된 주석 동의도 폐기한다 —
+                // 취소된 동의가 다음 저장에 몰래 쓰이는 경로 차단(수용 기준 '취소 시 폐기').
+                if matches!(self.modal, Some(Modal::Confirm { .. })) {
+                    self.strip_pending = None;
+                    self.strip_grant = None;
+                }
+                // rc2 P1-2 재검증: 복원/보관 모달을 Esc로 닫으면 비교 선택·
+                // '전체 보기'·보관 안내도 함께 정리(버튼 닫기와 동일 초기화).
+                if matches!(self.modal, Some(Modal::Restore { .. }) | Some(Modal::Archive { .. })) {
+                    self.reset_restore_view();
+                }
                 self.modal = None;
                 self.marked.iter_mut().for_each(|m| m.clear());
                 window.blur();
@@ -1610,6 +2242,10 @@ impl Dash {
                 // v1.2 3단계: 제안 초안 반영 / 마지막 정상 설정 복원 (모두 확인 모달 경유)
                 Some(Modal::Optimize { .. }) => self.apply_optimize(),
                 Some(Modal::LastGoodRestore) => self.restore_last_good(),
+                Some(Modal::Archive { idx }) => {
+                    let i = *idx;
+                    self.archive_now(i);
+                }
                 None => match self.focus {
                     Some(Field::Base) => self.do_apply_path(),
                     Some(Field::Hermes) => {
@@ -1788,68 +2424,195 @@ impl Dash {
             }
         }
         while let Ok(ev) = self.rx.try_recv() {
+            if !self.shared.lock().unwrap().accepts(&ev, self.busy) {
+                continue;
+            }
             changed = true;
-            match ev {
-                Ev::Status(host, port, _)
-                    if {
-                        let g = self.shared.lock().unwrap();
-                        self.busy || g.host != host || g.port != port
-                    } =>
-                {
-                    continue
+            // P0-2: Ready 응답을 기다리지 않고 지나가는 이벤트에서도 대기 만료를
+            // 확인한다 — 서버가 아예 응답하지 않는 시도가 무기한 남지 않는다.
+            let good_expired = self
+                .pending_good
+                .as_ref()
+                .is_some_and(|pg| win::now_unix() - pg.set_at > GOOD_WAIT_TTL);
+            if good_expired {
+                if let Some(pg) = self.pending_good.take() {
+                    self.push_log(&format!(
+                        "[GUI] 시도 #{}: 복구 지점 대기 시간 초과 — 기존 복구 지점 유지",
+                        pg.attempt
+                    ));
                 }
-                Ev::Status(_, _, Some(d)) => {
-                    self.status_label = if d["loading"] == true {
-                        "모델 로딩 중"
-                    } else if d["loaded"] == false {
-                        "서버 실행 중 · 모델 대기"
-                    } else {
-                        "실행 중"
+            }
+            match ev {
+                Ev::Status(PollKey { host, port, .. }, Some(d)) => {
+                    let now = win::now_unix();
+                    let s = status::parse_status_value(&d, true);
+                    // 서버/모델이 바뀌면 이전 그래프·경고·진행률 표본을 초기화한다.
+                    let key = format!("{host}:{port}|{}", s.model);
+                    if key != self.watch_key {
+                        self.watch_key = key;
+                        // rc2 P1-1 재검증: 후보본은 이 경로에서 load_started를
+                        // 안 비워 Loading(A)→Loading(B) 직행 시 경과 시간이
+                        // 새 모델로 이어졌다. 묶음 소거로 회귀 방지.
+                        purge_session_state(
+                            &mut self.load_trace,
+                            &mut self.load_prog,
+                            &mut self.load_started,
+                            &mut self.slots,
+                            &mut self.slots_err,
+                            &mut self.gpu_trend,
+                            &mut self.cpu_trend,
+                            true,
+                        );
                     }
-                    .into();
+                    self.status_label = s.phase.label();
+                    self.last_ok_at = now;
+                    self.snap = Some(s.clone());
+                    match &s.phase {
+                        status::Phase::Loading { .. } => {
+                            if self.load_started == 0.0 {
+                                self.load_started = now;
+                            }
+                            let percent = match &s.phase {
+                                status::Phase::Loading { percent, .. } => *percent,
+                                _ => None,
+                            };
+                            self.load_prog = self.load_trace.push(now, percent);
+                        }
+                        _ => {
+                            self.load_trace.reset();
+                            self.load_prog = None;
+                            self.load_started = 0.0;
+                        }
+                    }
                     self.dc_n = 0;
                     self.pf_n = 0;
                     self.dc = 0.;
                     self.pf = 0.;
                     self.up = true;
-                    // v1.2 3단계: 방금 저장·기동한 설정이 실제로 응답했으면 복귀 지점으로 확정.
-                    // (기록 없이 서버가 떠 있는 채로 열린 경우: 지금 디스크 설정을 시작점으로 삼는다.)
-                    if d["loading"] != true && d["loaded"] != false {
-                        if let Some(pg) = self.pending_good.take() {
-                            self.last_good = Some(bench::LastGood {
-                                value: pg,
-                                at: win::now_unix(),
-                                why: "방금 저장한 설정으로 서버가 응답함".into(),
-                            });
-                        } else if self.last_good.is_none()
-                            && !self.original["models"].as_array().is_none_or(Vec::is_empty)
-                            && !basalt::is_corrupted(&self.paths())
-                        {
-                            self.last_good = Some(bench::LastGood {
-                                value: self.original.clone(),
-                                at: win::now_unix(),
-                                why: "시작 시 불러온 설정 (서버가 이미 응답 중)".into(),
-                            });
+                    // v1.3.0 rc2 P0-2: 복구 지점 확정은 기동 시도 바인딩
+                    // (설치 경로·엔드포인트·기대 모델)과 대조한 뒤에만. 무관한
+                    // 응답·다른 모델의 Ready·만료는 기존 복구 지점을 그대로 둔다.
+                    // 저장 실패를 성공으로 표시하지 않는다 (last_good 미갱신).
+                    if s.phase.is_ready() {
+                        if let Some(pg) = self.pending_good.clone() {
+                            // 재검수(t_077b570a) P0: 모델이 일치해도 '이 포트에
+                            // 지금 답하는 프로세스가 이번 기동이 세운 것'이라는
+                            // 신원 증명이 있어야 확정한다 — 이전 시도 서버의
+                            // 지연 응답, 다른 프로그램의 같은 포트·모델 점유를
+                            // 걸러낸다. 엔드포인트가 맞을 때만 조회해 syscalls를
+                            // 낭비하지 않는다(Ignore/Drop은 판정기에서 먼저 탈락).
+                            let endpoint_match = host.trim() == pg.host.trim()
+                                && port.trim() == pg.port.trim();
+                            let listener = endpoint_match
+                                .then(|| {
+                                    port.trim().parse::<u16>().ok().and_then(|p| {
+                                        win::checked_listener(p).ok().flatten()
+                                    })
+                                })
+                                .flatten();
+                            let lineage = match (listener, pg.launch) {
+                                (Some(l), Some(pr)) => {
+                                    l == pr.wrapper
+                                        || win::proc_ancestors(l)
+                                            .is_some_and(|ch| ch.contains(&pr.wrapper))
+                                }
+                                _ => false,
+                            };
+                            match judge_good(
+                                &pg,
+                                now,
+                                &self.paths().base,
+                                &host,
+                                &port,
+                                &s.model,
+                                listener,
+                                lineage,
+                            ) {
+                                GoodVerdict::Ignore => {}
+                                GoodVerdict::KeepWaiting => {
+                                    if !pg.warned {
+                                        let mut p = pg.clone();
+                                        p.warned = true;
+                                        self.pending_good = Some(p);
+                                        self.push_log(&format!(
+                                            "[GUI] 시도 #{}: Ready 응답의 모델 '{}'은(는) 방금 저장한 설정의 모델이 아닙니다 — 복구 지점 갱신 보류 (기존 복구 지점 유지)",
+                                            pg.attempt,
+                                            if s.model.is_empty() { "(미보고)" } else { &s.model }
+                                        ));
+                                    }
+                                }
+                                GoodVerdict::Drop => {
+                                    self.pending_good = None;
+                                    self.push_log(&format!(
+                                        "[GUI] 시도 #{}: 복구 지점 대기 폐기 (만료 또는 설치 전환) — 기존 복구 지점 유지",
+                                        pg.attempt
+                                    ));
+                                }
+                                GoodVerdict::Unproven => {
+                                    if !pg.warned {
+                                        let mut p = pg.clone();
+                                        p.warned = true;
+                                        self.pending_good = Some(p);
+                                        self.push_log(&format!(
+                                            "[GUI] 시도 #{}: 응답 모델은 일치하지만 이 포트의 리스너가 이번 기동에서 증명되지 않았습니다 — 복구 지점 갱신 보류 (기존 복구 지점 유지)",
+                                            pg.attempt
+                                        ));
+                                    }
+                                }
+                                GoodVerdict::Foreign => {
+                                    if !pg.warned {
+                                        let mut p = pg.clone();
+                                        p.warned = true;
+                                        self.pending_good = Some(p);
+                                        self.push_log(&format!(
+                                            "[GUI] 시도 #{}: 응답 포트의 현재 리스너는 이번 시도가 세운 프로세스가 아닙니다(다른 프로그램 점유 또는 이전 시도 잔존) — 복구 지점 갱신 보류 (기존 복구 지점 유지)",
+                                            pg.attempt
+                                        ));
+                                    }
+                                }
+                                GoodVerdict::Confirm => {
+                                    let lg = bench::LastGood {
+                                        value: pg.cfg.clone(),
+                                        at: now,
+                                        why: "방금 저장한 설정의 모델로 서버 준비 완료 확인 · 리스너 신원 확인됨".into(),
+                                    };
+                                    match bench::save_recovery(&self.paths().base, &lg) {
+                                        Ok(()) => {
+                                            self.pending_good = None;
+                                            self.last_good = Some(lg);
+                                            self.push_log(&format!(
+                                                "[GUI] 복구 지점 갱신 (시도 #{}): 방금 저장한 설정으로 서버가 응답함 · 리스너 신원 확인됨",
+                                                pg.attempt
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            // 저장이 실패하면 성공으로 표시하지 않는다 —
+                                            // 기존 복구 지점 유지, 다음 Ready에서 재시도.
+                                            self.push_log(&format!(
+                                                "[GUI] 복구 지점 저장 실패 (기존 복구 지점 유지): {e}"
+                                            ));
+                                            let mut p = pg.clone();
+                                            p.warned = true;
+                                            self.pending_good = Some(p);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                    self.model_name = d
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
+                    self.model_name = s.model.clone();
                     self.engine = d
                         .get("engine")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    self.uptime = d.get("uptime_secs").and_then(Value::as_f64);
+                    // 엔진 키는 uptime_s (구버전 호환: uptime_secs 병행 읽기)
+                    self.uptime = d
+                        .get("uptime_s")
+                        .or_else(|| d.get("uptime_secs"))
+                        .and_then(Value::as_f64);
                     if let Some(lt) = d.get("last_timings") {
-                        let now = win::now_unix();
-                        let age = lt
-                            .get("at")
-                            .and_then(Value::as_f64)
-                            .map(|a| now - a)
-                            .unwrap_or(9999.0);
+                        let age = s.last_at.map(|a| now - a).unwrap_or(9999.0);
                         if age < 180.0 {
                             if let (Some(v), Some(n)) = (
                                 lt.get("prompt_per_second").and_then(Value::as_f64),
@@ -1878,22 +2641,59 @@ impl Dash {
                     }
                     self.was_up = Some(true);
                 }
-                Ev::Status(_, _, None) => {
-                    self.status_label =
-                        if win::listener_pid(self.shared.lock().unwrap().port.parse().unwrap_or(0))
-                            .is_some()
-                        {
-                            "응답 없음"
+                Ev::Slots(_, res) => match res {
+                    Ok(v) => {
+                        self.slots = v;
+                        self.slots_err = None;
+                    }
+                    // 실패해도 슬롯 목록 자체는 마지막 성공본을 유지하고 사유만 띄운다
+                    // (서버 상태·자원 표시는 이 채널과 독립 — 그대로 유지됨).
+                    Err(e) => self.slots_err = Some(e),
+                },
+                Ev::Status(_, None) => {
+                    let listener =
+                        win::listener_pid(self.shared.lock().unwrap().port.parse().unwrap_or(0))
+                            .is_some();
+                    self.status_label = if listener { "응답 없음" } else { "중지됨" }.into();
+                    self.snap = Some(status::Snap {
+                        phase: if listener {
+                            status::Phase::Waking
                         } else {
-                            "중지됨"
+                            status::Phase::Stopped
+                        },
+                        ..status::Snap {
+                            phase: status::Phase::Stopped, // base 전용 — 위 명시 값이 덮어씀
+                            model: String::new(),
+                            uptime_s: None,
+                            running: None,
+                            queued: None,
+                            last_prompt_tok_s: None,
+                            last_gen_tok_s: None,
+                            last_at: None,
+                            machine: None,
+                            ctx_native: None,
                         }
-                        .into();
+                    });
                     self.engine.clear();
                     self.model_name.clear();
                     self.best_dc = 0.;
                     self.best_pf = 0.;
                     self.dc_n = 0;
                     self.pf_n = 0;
+                    // rc2 P1-1카드: 연결 해제에서도 로딩 시작 시각과 슬롯 목록을
+                    // 초기화한다. 후보본은 표본만 지우고 load_started/slots를 남겨
+                    // 재연결 시 이전 서버의 '경과 시간'과 슬롯 유령이 이어졌다.
+                    // 로컬 자원 추이는 해제와 무관하게 유지(clear_trends=false).
+                    purge_session_state(
+                        &mut self.load_trace,
+                        &mut self.load_prog,
+                        &mut self.load_started,
+                        &mut self.slots,
+                        &mut self.slots_err,
+                        &mut self.gpu_trend,
+                        &mut self.cpu_trend,
+                        false,
+                    );
                     if self.status_label == "중지됨" && self.up {
                         self.use_saved_endpoint();
                     }
@@ -1908,6 +2708,22 @@ impl Dash {
                     self.cpu = cpu;
                     self.ram = ram;
                     self.gpu = gpu;
+                    // 60초 추이 (메모리 전용): GPU 사용률은 서버 machine 값 우선, 없으면 로컬 측정
+                    let now = win::now_unix();
+                    if let Some(c) = cpu {
+                        self.cpu_trend.push(now, c);
+                    }
+                    let gutil = self
+                        .snap
+                        .as_ref()
+                        .and_then(|s| s.machine.as_ref())
+                        .and_then(|m| m.gpu_util)
+                        .or_else(|| gpu.map(|(u, _, _)| u));
+                    if self.up {
+                        if let Some(u) = gutil {
+                            self.gpu_trend.push(now, u);
+                        }
+                    }
                 }
                 Ev::LogReset(p) => {
                     self.logs.clear();
@@ -1932,11 +2748,42 @@ impl Dash {
                         self.tail_skip = self.tail_skip.min(max_skip);
                     }
                 }
-                Ev::Finished(result) => {
+                Ev::LaunchProof(id, proof) => {
+                    // 이번 시도 티켓에 리스너 신원 각인 — 확정 판정이 참조할 증거.
+                    if stamp_launch(&mut self.pending_good, id, proof) {
+                        self.push_log(&format!(
+                            "[GUI] 리스너 신원 기록 · 래퍼 pid {} → 포트 수신 pid {}",
+                            proof.wrapper, proof.listener
+                        ));
+                    } else {
+                        self.push_log(&format!(
+                            "[GUI] 오래된 리스너 통지 #{id} 폐기 (대기 티켓 없음/세대 불일치)"
+                        ));
+                    }
+                }
+                Ev::Finished(id, result) => {
+                    // 재검수(t_077b570a): 워커 통지는 현재 시도와 번호가 맞을
+                    // 때만 상태에 반영한다 — 이전 세대 워커의 지연 통지가
+                    // busy/티켓을 덮지 못한다.
+                    if !accept_worker_event(id, self.active_attempt) {
+                        self.push_log(&format!(
+                            "[GUI] 오래된 작업 통지 #{id} 폐기 · 현재 시도 #{}",
+                            self.active_attempt
+                        ));
+                        continue;
+                    }
                     self.set_busy(false, "확인 중…");
                     self.was_up = None;
-                    if result.is_err() {
+                    if finished_clears_ticket(&self.pending_good, id, result.is_ok()) {
+                        let attempt = self
+                            .pending_good
+                            .as_ref()
+                            .map(|p| p.attempt)
+                            .unwrap_or(0);
                         self.pending_good = None;
+                        self.push_log(&format!(
+                            "[GUI] 시도 #{attempt}: 기동 실패로 복구 후보 폐기 · 이전 복구 지점 그대로 유지"
+                        ));
                     }
                     match result {
                         Ok(()) => {
@@ -2039,6 +2886,37 @@ fn card_body(title: String, children: Vec<AnyElement>) -> Div {
                 .child(title),
         )
         .children(children)
+}
+
+/// 상태 알약(칩) — 서버 현황 상단 행용. 색은 상태 강도를 따른다.
+fn chip(text: String, color: u32) -> AnyElement {
+    div()
+        .px_2()
+        .py_1()
+        .rounded(px(999.0))
+        .bg(col(color, 0.14))
+        .border_1()
+        .border_color(col(color, 0.45))
+        .text_size(px(12.0))
+        .text_color(col(color, 1.0))
+        .flex_shrink_0()
+        .child(text)
+        .into_any_element()
+}
+
+/// 최근 60초 추이를 텍스트 스파크라인으로 (레이아웃 리스크 없는 최소 표시).
+fn spark(t: &status::Trend) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if t.pts.is_empty() {
+        return "—".into();
+    }
+    t.pts
+        .iter()
+        .map(|&(_, v)| {
+            let idx = (((v / 100.0).clamp(0.0, 1.0)) * 7.0).round() as usize;
+            BARS[idx.min(7)]
+        })
+        .collect()
 }
 
 fn lb(t: &str) -> AnyElement {
@@ -2509,6 +3387,47 @@ fn meter(name: &'static str, val_text: String, frac: f32, color: u32) -> AnyElem
         .into_any_element()
 }
 
+/// 보관함 이동을 파일시스템 조작만으로 수행하는 순수 함수 (rc2 P1-2카드).
+/// 개인 폴더를 건드리지 않는 테스트가 루트를 주입할 수 있게 분리한다.
+/// 규칙: ① 보관함에 동명 파일이 있으면 덮지 않고 거부 — Windows의 fs::rename은
+/// REPLACE_EXISTING이라 미리 확인하지 않으면 지난 보관본이 한 클릭에 사라진다.
+/// ② 다른 볼륨이면 rename이 실패하므로(ERROR_NOT_SAME_DEVICE) 복사→크기 확인→
+/// 원본 삭제. D:\ 설치 백업을 C:\ 보관함으로 옮기는 것이 기본 경로인데 후보본은
+/// 여기서 항상 "이동 실패"였다. 어떤 단계에서 실패해도 원본은 보존하고 사유를 돌려준다.
+fn move_to_kept(kept_dir: &Path, src: &Path) -> Result<(), String> {
+    let name = src
+        .file_name()
+        .map(|n| n.to_os_string())
+        .ok_or_else(|| "백업 파일 이름이 없습니다".to_owned())?;
+    fs::create_dir_all(kept_dir).map_err(|e| format!("보관함 폴더 만들기 실패: {e}"))?;
+    let dest = kept_dir.join(&name);
+    if dest.exists() {
+        return Err(format!(
+            "보관함에 동명 파일이 이미 있어요 ({}) — 보관본과 원본 모두 그대로 둡니다",
+            name.to_string_lossy()
+        ));
+    }
+    if fs::rename(src, &dest).is_err() {
+        // 볼륨 차이 등: 복사 경로로 폴백. 실패 시 dest 잔해를 치우고 원본은 건드리지 않는다.
+        if let Err(e) = fs::copy(src, &dest) {
+            let _ = fs::remove_file(&dest);
+            return Err(format!("복사 실패: {e}"));
+        }
+        let src_sz = fs::metadata(src).map(|m| m.len()).unwrap_or(u64::MAX);
+        let dst_sz = fs::metadata(&dest).map(|m| m.len()).unwrap_or(u64::MAX ^ 1);
+        if src_sz != dst_sz {
+            let _ = fs::remove_file(&dest);
+            return Err(format!("복사 후 크기 불일치 (원본 {src_sz} · 사본 {dst_sz})"));
+        }
+        if let Err(e) = fs::remove_file(src) {
+            return Err(format!(
+                "원본 삭제 실패: {e} — 보관함 사본은 남고 원본도 그대로입니다 (중복 확인 필요)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn modal_card(
     title: &str,
     color: u32,
@@ -2714,7 +3633,7 @@ impl Render for Dash {
                     .bg(col(PURPLE, 0.18))
                     .text_color(col(PURPLE, 1.0))
                     .rounded(px(6.0))
-                    .child("v1.2.1b"),
+                    .child("v1.3.0"),
             )
             .child(status_dot(up))
             .child(
@@ -3438,6 +4357,189 @@ impl Render for Dash {
             ),
         ];
 
+        // v1.3.0 P1: 서버 현황 상단 카드 — 단계/모델/가동/요청 + 로딩 진행 + 자원 추이 + 컨텍스트 슬롯
+        let now = win::now_unix();
+        let snap = self.snap.clone();
+        let phase_color: u32 = match snap.as_ref().map(|s| &s.phase) {
+            Some(status::Phase::Ready) => GREEN,
+            Some(status::Phase::Loading { .. }) => ACCENT,
+            Some(status::Phase::Waking) | Some(status::Phase::Handshake) | Some(status::Phase::WaitingModel) => AMBER,
+            _ => TEXT_SUB,
+        };
+        let mut stat_children: Vec<AnyElement> = Vec::new();
+        {
+            let mut row = div().flex().flex_wrap().items_center().gap_3().flex_shrink_0();
+            row = row.child(
+                div()
+                    .text_size(px(15.0))
+                    .text_color(col(phase_color, 1.0))
+                    .child(self.status_label.clone()),
+            );
+            if let Some(s) = &snap {
+                if !s.model.is_empty() {
+                    row = row.child(chip(s.model.clone(), ACCENT));
+                }
+                if let Some(u) = s.uptime_s {
+                    row = row.child(chip(format!("가동 {}", status::fmt_uptime(u)), TEXT_SUB));
+                }
+                row = row.child(chip(
+                    format!("실행 {} · 대기 {}", s.running.unwrap_or(0), s.queued.unwrap_or(0)),
+                    if s.queued.unwrap_or(0) > 0 { AMBER } else { GREEN },
+                ));
+            }
+            let age_txt = if self.last_ok_at == 0.0 {
+                "조회 전".to_string()
+            } else if now - self.last_ok_at > 5.0 {
+                format!("연결 끊김 · {}", status::fmt_age(now, self.last_ok_at))
+            } else {
+                format!("정상 · {}", status::fmt_age(now, self.last_ok_at))
+            };
+            row = row.child(chip(
+                age_txt,
+                if self.up && self.last_ok_at > 0.0 && now - self.last_ok_at <= 5.0 { GREEN } else { AMBER },
+            ));
+            stat_children.push(row.into_any_element());
+        }
+        // 로딩 진행: 존재하는 값만, 속도는 증가 표본 충분 시에만 (LoadTrace 규칙)
+        if let Some(status::Phase::Loading { kind, percent, gib }) = snap.as_ref().map(|s| s.phase.clone()) {
+            let mut parts: Vec<String> = Vec::new();
+            if kind.as_deref() == Some("wake") {
+                parts.push("절전 해제".into());
+            }
+            if let Some(g) = gib {
+                parts.push(format!("{g:.1} GiB"));
+            }
+            if self.load_started > 0.0 {
+                parts.push(format!("경과 {}", status::fmt_uptime(now - self.load_started)));
+            }
+            match self.load_prog {
+                Some((_, Some(eta))) => parts.push(format!("예상 잔여 {}", status::fmt_uptime(eta))),
+                Some((_, None)) => parts.push("속도 표본 수집 중".into()),
+                None => parts.push("진행률 수치 없음 · 단계만 표시".into()),
+            }
+            stat_children.push(meter("모델 로딩", parts.join("  ·  "), percent.unwrap_or(0.0) as f32 / 100.0, ACCENT));
+        }
+        // 자원 추이(60초 메모리) + 센서 첫값
+        {
+            let mut row = div().flex().flex_wrap().items_center().gap_3().flex_shrink_0();
+            row = row.child(lb(&format!("GPU 추이 60초  {}", spark(&self.gpu_trend))));
+            row = row.child(lb(&format!("CPU 추이 60초  {}", spark(&self.cpu_trend))));
+            stat_children.push(row.into_any_element());
+            if let Some(m) = snap.as_ref().and_then(|s| s.machine.clone()) {
+                let mut sens: Vec<String> = Vec::new();
+                if let Some(n) = &m.gpu_name {
+                    sens.push(n.clone());
+                }
+                if let Some(t) = m.gpu_temp {
+                    sens.push(format!("{t:.0}°C"));
+                }
+                if let Some(p) = m.gpu_power {
+                    sens.push(format!("{p:.0}W"));
+                }
+                if let (Some(u), Some(t)) = (m.gpu_used_mib, m.gpu_total_mib) {
+                    if t > 0.0 {
+                        sens.push(format!("VRAM {}/{} MiB", status::fmt_ko(u as u64), status::fmt_ko(t as u64)));
+                    }
+                }
+                if let (Some(u), Some(t)) = (m.ram_used, m.ram_total) {
+                    if t > 0.0 {
+                        sens.push(format!("RAM {u:.1} / {t:.1} GiB"));
+                    }
+                }
+                if !sens.is_empty() {
+                    stat_children.push(lb(&sens.join("  ·  ")));
+                }
+            }
+        }
+        // 컨텍스트 (GET /slots) — 슬롯별 비율·잔여량, 합산 금지
+        stat_children.push(lb("컨텍스트 (슬롯별 · 합산하지 않음)"));
+        if let Some(err) = &self.slots_err {
+            stat_children.push(multiline(
+                &format!("슬롯 정보를 가져오지 못했어요: {err}\n서버 상태와 자원은 계속 표시합니다."),
+                12.0,
+                AMBER,
+                false,
+            ));
+        } else if self.slots.is_empty() {
+            stat_children.push(lb(if self.up { "슬롯 정보 대기 중…" } else { "서버가 꺼져 있어요" }));
+        } else {
+            for sl in self.slots.iter().take(8) {
+                let w = sl.warn();
+                let busy = if sl.processing { "처리 중" } else { "유휴" };
+                // rc2 P1-1카드: 값 0과 '수신되지 않음'을 구분해 표시한다. 누락을
+                // 0으로 계산하면 잔여량이 한도 전체로 부풀려져 안심 화면이 된다.
+                let line = match (sl.pct(), sl.missing_reason()) {
+                    (Some(p), _) => format!(
+                        "#{} {busy}  {} / {} ({:.1}%)  잔여 {}  {}",
+                        sl.id,
+                        sl.ctx_used.map(status::fmt_ko).unwrap_or_else(|| "미수신".into()),
+                        status::fmt_ko(sl.n_ctx),
+                        p,
+                        sl.remaining().map(status::fmt_ko).unwrap_or_default(),
+                        w.label(),
+                    ),
+                    (None, Some(r)) => format!("#{} {busy}  잔여 계산 생략 · {r}", sl.id),
+                    (None, None) => format!("#{} {busy}", sl.id),
+                };
+                stat_children.push(multiline(&line, 12.0, w.color(), false));
+            }
+            if self.slots.len() > 8 {
+                stat_children.push(lb(&format!("… 외 {}개 슬롯", self.slots.len() - 8)));
+            }
+        }
+        stat_children.push(btn(
+            "b-diag",
+            if self.diag_open { "상세 진단 ▴" } else { "상세 진단 ▾" }.into(),
+            TEXT_SUB,
+            120.0,
+            // rc2 P1-1카드: 열람을 차단하지 않는다. 후보본은 다섯 번째 인자(enabled)가
+            // false 고정이라 버튼이 회색으로 뜨고 diag_open 토글 자체가 도달 불가였다.
+            true,
+            cx.listener(|this, _, _, _| this.diag_open = !this.diag_open),
+        ));
+        if self.diag_open {
+            if let Some(s) = &snap {
+                if let (Some(p), Some(g)) = (s.last_prompt_tok_s, s.last_gen_tok_s) {
+                    let at = s
+                        .last_at
+                        .map(|t| status::fmt_age(now, t))
+                        .unwrap_or_else(|| "시각 모름".into());
+                    stat_children.push(lb(&format!(
+                        "마지막 요청: 프롬프트 {p:.0} tok/s · 생성 {g:.1} tok/s · 측정 {at} (실시간 값과 구분)"
+                    )));
+                }
+                if let Some(m) = &s.machine {
+                    let mut missing: Vec<&str> = Vec::new();
+                    if m.gpu_util.is_none() {
+                        missing.push("GPU 사용률");
+                    }
+                    if m.gpu_temp.is_none() {
+                        missing.push("온도");
+                    }
+                    if m.gpu_power.is_none() {
+                        missing.push("전력");
+                    }
+                    if m.ram_total.is_none() {
+                        missing.push("RAM");
+                    }
+                    if !missing.is_empty() {
+                        stat_children.push(lb(&format!("센서 없음: {} — 이 항목은 표시하지 않아요", missing.join(", "))));
+                    }
+                }
+                if s.ctx_native.is_none() {
+                    stat_children.push(lb("컨텍스트 한도(native) 값이 없어요 — 엔진 버전 차이에 따른 표시 생략"));
+                }
+            }
+            let diags = status::diagnose(self.logs.make_contiguous());
+            if diags.is_empty() {
+                stat_children.push(lb("최근 로그에서 진단된 오류 없음"));
+            }
+            for (title, msg) in diags {
+                stat_children.push(multiline(&format!("{title}: {msg}"), 12.0, RED, false));
+            }
+            stat_children.push(lb(&format!("원본 로그 위치: {}\\logs", self.paths().base.display())));
+        }
+
         // 로그 카드
         let total = self.logs.len();
         let end = total.saturating_sub(self.tail_skip);
@@ -3534,6 +4636,17 @@ impl Render for Dash {
                         "설정을 저장하고 서버를 재시작할까요?\n이 서버로 Hermes 채팅이 구동 중이면 대화가 끊깁니다.",
                         RED,
                     ),
+                    ConfirmKind::SaveStrip => (
+                        "주석 제거 경고",
+                        "이 설정 파일에는 // 주석이 있습니다.\nGUI에서 편집해 저장하면 주석이 모두 사라집니다.\n저장 직전 원본은 자동으로 백업됩니다.\n\n그래도 저장할까요? (취소 시 파일은 그대로입니다)",
+                        AMBER,
+                    ),
+                    // v1.3.0 rc2 P0-a: 복원도 주석을 지운다 — 저장과 형평성 맞게 먼저 고지.
+                    ConfirmKind::RestoreStrip => (
+                        "주석 손실 고지",
+                        "마지막 정상 설정으로 복원하면 현재 파일의 // 주석이 모두 사라집니다.\n현재 파일은 복원 직전 자동 백업으로 남습니다.\n\n그래도 복원할까요? (취소 시 파일은 그대로입니다)",
+                        AMBER,
+                    ),
                 };
                 modal_card(
                     title,
@@ -3554,7 +4667,13 @@ impl Render for Dash {
                             TEXT_SUB,
                             90.0,
                             true,
-                            cx.listener(|this, _, _, _| this.modal = None),
+                            // v1.3.0 rc2 P0-a: 확인 모달 취소는 동의 티켓도 폐기 (수용
+                            // 기준 '취소·실패·경로 변경 때 폐기').
+                            cx.listener(|this, _, _, _| {
+                                this.strip_pending = None;
+                                this.strip_grant = None;
+                                this.modal = None;
+                            }),
                         ),
                         btn(
                             "m-yes",
@@ -3856,11 +4975,22 @@ impl Render for Dash {
                 ],
             ),
             Modal::Restore { sel } => {
+                // rc2 P1-1/P1-2카드: 목록에 유효한 선택이 있으면 조작 버튼을 활성으로
+                // 둔다. 후보본은 보관함 이동/A/B/전체 보기 4개가 enabled=false 고정이라
+                // 모달이 열려도 조작 자체가 도달 불가였다.
+                let has_sel = self.backups.get(sel).is_some();
                 let mut body: Vec<AnyElement> = vec![lb(
                     "복원할 백업을 고르세요 · 복원 직전 설정도 백업으로 남습니다 · 서버 재시작부터 적용됩니다",
                 )];
-                for (i, b) in self.backups.iter().enumerate().take(12) {
+                let shown = if self.bak_all { self.backups.len() } else { 10.min(self.backups.len()) };
+                for (i, b) in self.backups.iter().enumerate().take(shown) {
                     let name = b.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    let mark = match (self.bak_a, self.bak_b) {
+                        (Some(a), Some(bx)) if a == i && bx == i => "A·B",
+                        (Some(a), _) if a == i => "A",
+                        (_, Some(bx)) if bx == i => "B",
+                        _ => "",
+                    };
                     body.push(
                         div()
                             .id(ElementId::Name(format!("rsrow::{i}").into()))
@@ -3876,21 +5006,94 @@ impl Render for Dash {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(if i == sel { col(GREEN, 1.0) } else { col(TEXT, 0.85) })
-                                    .child(format!("{}{name}", if i == sel { "▶ " } else { "   " })),
+                                    .child(format!(
+                                        "{}{name}{}",
+                                        if i == sel { "▶ " } else { "   " },
+                                        if mark.is_empty() { String::new() } else { format!("  [{mark}]") }
+                                    )),
                             )
                             .into_any_element(),
                     );
                 }
-                if self.backups.len() > 12 {
-                    body.push(lb(&format!("… 최근 12개만 표시 (전체 {}개)", self.backups.len())));
+                if !self.bak_all && self.backups.len() > 10 {
+                    body.push(lb(&format!("… 최근 10개만 표시 (전체 {}개 · 아래 '전체 보기')", self.backups.len())));
+                }
+                // 비교 A·B가 둘 다 선택되면 두 백업의 차이를 보여준다 (읽기 전용)
+                if let (Some(a), Some(bx)) = (self.bak_a, self.bak_b) {
+                    if let (Some(pa), Some(pb)) = (self.backups.get(a), self.backups.get(bx)) {
+                        body.push(div().h(px(6.0)).into_any());
+                        let na = pa.file_name().unwrap_or_default().to_string_lossy().to_string();
+                        let nb = pb.file_name().unwrap_or_default().to_string_lossy().to_string();
+                        body.push(multiline(&format!("비교 — A: {na}  /  B: {nb}"), 12.0, PURPLE, false));
+                        match (
+                            fs::read_to_string(pa).ok().and_then(|t| cfgjson::parse_json(&t).ok()),
+                            fs::read_to_string(pb).ok().and_then(|t| cfgjson::parse_json(&t).ok()),
+                        ) {
+                            (Some(va), Some(vb)) => {
+                                let diff = cfgjson::value_diff(&va, &vb);
+                                if diff.is_empty() {
+                                    body.push(lb("두 백업의 설정 값은 동일합니다."));
+                                }
+                                for (k, o, n) in diff.iter().take(10) {
+                                    body.push(lb(&format!("{k}: {o} → {n}")));
+                                }
+                                if diff.len() > 10 {
+                                    body.push(lb(&format!("… 외 {}건", diff.len() - 10)));
+                                }
+                            }
+                            _ => body.push(multiline("한쪽 백업을 읽을 수 없어 비교할 수 없어요.", 12.0, AMBER, false)),
+                        }
+                    }
+                }
+                if let Some(note) = &self.kept_note {
+                    body.push(multiline(note, 12.0, GREEN, false));
                 }
                 modal_card(
                     "이전 설정 복원",
                     AMBER,
                     body,
                     vec![
-                        btn("m-rs-cancel", "취소".into(), TEXT_SUB, 90.0, true, cx.listener(|this, _, _, _| this.modal = None)),
-                        btn("m-rs-ok", "선택 백업 복원".into(), AMBER, 150.0, true, cx.listener(move |this, _, _, _| this.restore_now(sel))),
+                        btn("m-rs-cancel", "닫기".into(), TEXT_SUB, 90.0, true, cx.listener(|this, _, _, _| {
+                            this.modal = None;
+                            this.reset_restore_view();
+                        })),
+                        btn("m-rs-all", if self.bak_all { "최근 10개" } else { "전체 보기" }.into(), TEXT_SUB, 110.0, has_sel, cx.listener(|this, _, _, _| {
+                            this.bak_all = !this.bak_all;
+                            // rc2 P1-2 재검증: 접은 뒤 선택이 최근 10개 밖이면
+                            // 마지막 가시 항목으로 조임 — 안 보이는 선택을 조작하는
+                            // 상태를 만들지 않는다.
+                            if !this.bak_all {
+                                if let Some(Modal::Restore { sel }) = &mut this.modal {
+                                    *sel = (*sel).min(9).min(this.backups.len().saturating_sub(1));
+                                }
+                            }
+                        })),
+                        btn("m-rs-a", "A로 비교".into(), PURPLE, 100.0, has_sel, cx.listener(move |this, _, _, _| this.bak_a = Some(sel))),
+                        btn("m-rs-b", "B로 비교".into(), PURPLE, 100.0, has_sel, cx.listener(move |this, _, _, _| this.bak_b = Some(sel))),
+                        btn("m-rs-keep", "보관함 이동".into(), BLUE, 120.0, has_sel, cx.listener(move |this, _, _, _| this.modal = Some(Modal::Archive { idx: sel }))),
+                        btn("m-rs-ok", "선택 백업 복원".into(), AMBER, 150.0, has_sel, cx.listener(move |this, _, _, _| this.restore_now(sel))),
+                    ],
+                )
+            }
+            // v1.3.0: GUI 백업 보관 — 자동 삭제 없음, 확인 후 보관함 폴더로 이동만 한다
+            Modal::Archive { idx } => {
+                let name = self
+                    .backups
+                    .get(idx)
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                    .unwrap_or_default();
+                modal_card(
+                    "백업 보관함 이동",
+                    BLUE,
+                    vec![multiline(
+                        &format!("{name}\n\n이 백업을 보관함 폴더로 옮깁니다.\n파일이 삭제되지는 않고, 보관함에서 언제든 다시 찾을 수 있습니다.\n(자동 삭제는 이 GUI가 하지 않아요)"),
+                        12.5,
+                        TEXT,
+                        false,
+                    )],
+                    vec![
+                        btn("m-ar-cancel", "취소".into(), TEXT_SUB, 90.0, true, cx.listener(move |this, _, _, _| this.modal = Some(Modal::Restore { sel: idx }))),
+                        btn("m-ar-ok", "보관함으로 이동".into(), PURPLE, 150.0, true, cx.listener(move |this, _, _, _| this.archive_now(idx))),
                     ],
                 )
             }
@@ -3930,7 +5133,7 @@ impl Render for Dash {
             }
             // v1.2 3단계: 마지막 정상 설정 복귀 확인
             Modal::LastGoodRestore => {
-                let body: Vec<AnyElement> = match &self.last_good {
+                let mut body: Vec<AnyElement> = match &self.last_good {
                     Some(lg) => vec![
                         lb(&format!("기록: {} · {}", lg.why, lg.stamp())),
                         lb("복원 직전 현재 설정은 백업으로 남습니다 (삭제 없음). 디스크 파일이 파손된 상태면 파손본을 .broken-…로 보존하고 긴급 복귀합니다."),
@@ -3938,6 +5141,21 @@ impl Render for Dash {
                     ],
                     None => vec![lb("아직 기록이 없어요 — 설정 저장 후 서버가 응답하면 그때부터 기록됩니다.")],
                 };
+                // v1.3.0: 복원 전 변경점 — 정상 기록과 현재 설정의 차이을 먼저 보여준다
+                if let Some(lg) = &self.last_good {
+                    let diff = cfgjson::value_diff(&lg.value, &self.cfg);
+                    if diff.is_empty() {
+                        body.push(lb("현재 설정은 정상 기록과 같습니다 (변경점 없음)."));
+                    } else {
+                        body.push(multiline(&format!("변경점 {}건 (정상 → 현재):", diff.len()), 12.0, AMBER, false));
+                        for (k, o, n) in diff.iter().take(8) {
+                            body.push(lb(&format!("{k}: {o} → {n}")));
+                        }
+                        if diff.len() > 8 {
+                            body.push(lb(&format!("… 외 {}건", diff.len() - 8)));
+                        }
+                    }
+                }
                 modal_card(
                     "마지막 정상 설정 복원",
                     AMBER,
@@ -5140,6 +6358,11 @@ impl Render for Dash {
                     .w_full()
                     .max_w(px(1440.)),
             )
+            .child(
+                card_body("서버 현황".into(), stat_children)
+                    .w_full()
+                    .max_w(px(1440.)),
+            )
             .child(info);
 
         // 루트 = size_full(): 뷰포트-상대라 gpui 렌더 배율이 흔들려도(1.0↔창 배율)
@@ -5180,7 +6403,7 @@ fn main() {
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Basalt 서버 관리자 v1.2.1b")),
+                    title: Some(SharedString::from("Basalt 서버 관리자 v1.3.0")),
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(980.0), px(680.0))),
