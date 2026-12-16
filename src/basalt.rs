@@ -102,8 +102,10 @@ pub fn settings_path() -> PathBuf {
 }
 
 pub fn load_settings() -> Value {
+    // 메모장/PowerShell이 붙인 UTF-8 BOM을 제거하지 않으면 serde_json 파싱이 실패한다 (v1.3.1)
     fs::read_to_string(settings_path())
         .ok()
+        .map(|s| s.trim_start_matches('\u{feff}').to_string())
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| json!({}))
 }

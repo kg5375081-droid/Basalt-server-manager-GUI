@@ -25,25 +25,99 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 // ---------------- 팔레트 ----------------
-const BG: u32 = 0x151b26;
-const CARD: u32 = 0x1e2635;
-const INSET: u32 = 0x111722;
-const BORDER: u32 = 0x33405a;
-const TEXT: u32 = 0xe8edf6;
-const TEXT_SUB: u32 = 0x8c9ab9;
-const ACCENT: u32 = 0x4f8ef7;
-const GREEN: u32 = 0x5fbf8c;
-const RED: u32 = 0xd9605f;
-const AMBER: u32 = 0xd9a15f;
-const PURPLE: u32 = 0xa78bfa;
-const BLUE: u32 = 0x61afef;
+// ---------- 테마 팔레트 (v1.3.1: 3종 런타임 전환 · 사이드바 하단 메뉴) ----------
+#[derive(Clone, Copy)]
+struct Palette {
+    sidebar: u32,
+    bg: u32,
+    card: u32,
+    inset: u32,
+    border: u32,
+    text: u32,
+    text_sub: u32,
+    accent: u32,
+    green: u32,
+    red: u32,
+    amber: u32,
+    purple: u32,
+    blue: u32,
+}
+
+const PALETTES: [(&str, Palette); 3] = [
+    (
+        "기관실 (따뜻한 황동)",
+        Palette {
+            sidebar: 0x12110c,
+            bg: 0x17160f,
+            card: 0x201e14,
+            inset: 0x100f09,
+            border: 0x54492a,
+            text: 0xe9e3cf,
+            text_sub: 0x9a9179,
+            accent: 0xd9a92f,
+            green: 0x46c98f,
+            red: 0xe05252,
+            amber: 0xd9a92f,
+            purple: 0xb98fd4,
+            blue: 0x8fa8bf,
+        },
+    ),
+    (
+        "실험실 노트 (라이트)",
+        Palette {
+            sidebar: 0xe6e0d0,
+            bg: 0xece7da,
+            card: 0xf4f0e6,
+            inset: 0xfbf8f0,
+            border: 0xc9c2ae,
+            text: 0x22344a,
+            text_sub: 0x7d7663,
+            accent: 0x2c5b8a,
+            green: 0x3a7d5c,
+            red: 0xb23a2e,
+            amber: 0x8a6d1f,
+            purple: 0x6f5a8e,
+            blue: 0x2c5b8a,
+        },
+    ),
+    (
+        "뉴트럴 (무채색)",
+        Palette {
+            sidebar: 0x111111,
+            bg: 0x141414,
+            card: 0x1c1c1c,
+            inset: 0x0e0e0e,
+            border: 0x303030,
+            text: 0xf1f1f1,
+            text_sub: 0x8f8f8f,
+            accent: 0xe0a33e,
+            green: 0x5dbb83,
+            red: 0xd9605f,
+            amber: 0xe0a33e,
+            purple: 0x9a8fb0,
+            blue: 0xe0a33e,
+        },
+    ),
+];
+
+static THEME_ID: AtomicU32 = AtomicU32::new(2);
+
+fn pal() -> &'static Palette {
+    &PALETTES[THEME_ID.load(Ordering::Relaxed).min(2) as usize].1
+}
+
+fn set_theme_id(i: u32) {
+    let i = i.min(2);
+    THEME_ID.store(i, Ordering::Relaxed);
+    save_setting("theme", &i.to_string());
+}
 
 fn col(hex: u32, a: f32) -> Hsla {
     Rgba {
@@ -743,6 +817,14 @@ impl Dash {
 
     fn new(cx: &mut App) -> Dash {
         let settings = load_settings();
+        // v1.3.1: 저장된 테마 복원 (0=기관실 1=노트 2=중립 · 기본 중립)
+        if let Some(t) = settings
+            .get("theme")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            THEME_ID.store(t.min(2), Ordering::Relaxed);
+        }
         let saved = settings
             .get("root")
             .and_then(Value::as_str)
@@ -2872,9 +2954,9 @@ fn card_body(title: String, children: Vec<AnyElement>) -> Div {
         .flex_shrink_0()
         .overflow_hidden()
         .gap_2()
-        .bg(col(CARD, 1.0))
+        .bg(col(pal().card, 1.0))
         .border_1()
-        .border_color(col(BORDER, 1.0))
+        .border_color(col(pal().border, 1.0))
         .rounded(px(12.0))
         .px_4()
         .py_3()
@@ -2882,7 +2964,7 @@ fn card_body(title: String, children: Vec<AnyElement>) -> Div {
             div()
                 .text_size(px(13.0))
                 .font_weight(FontWeight(700.0))
-                .text_color(col(TEXT, 1.0))
+                .text_color(col(pal().text, 1.0))
                 .child(title),
         )
         .children(children)
@@ -2922,7 +3004,7 @@ fn spark(t: &status::Trend) -> String {
 fn lb(t: &str) -> AnyElement {
     div()
         .text_size(px(12.0))
-        .text_color(col(TEXT_SUB, 1.0))
+        .text_color(col(pal().text_sub, 1.0))
         .child(t.to_string())
         .into_any_element()
 }
@@ -3331,9 +3413,9 @@ fn field_box(
         .flex()
         .items_center()
         .px_2()
-        .bg(col(INSET, 1.0))
+        .bg(col(pal().inset, 1.0))
         .border_1()
-        .border_color(col(if focused { ACCENT } else { BORDER }, 1.0))
+        .border_color(col(if focused { pal().accent } else { pal().border }, 1.0))
         .rounded(px(8.0))
         .cursor_text()
         .on_click(move |e, w, c| {
@@ -3343,7 +3425,7 @@ fn field_box(
         .child(
             div()
                 .text_size(px(12.5))
-                .text_color(col(TEXT, 1.0))
+                .text_color(col(pal().text, 1.0))
                 .child(value),
         )
         .child(InputBridge { fh, dash, slot })
@@ -3360,7 +3442,7 @@ fn meter(name: &'static str, val_text: String, frac: f32, color: u32) -> AnyElem
             div()
                 .w(px(60.0))
                 .text_size(px(12.0))
-                .text_color(col(TEXT, 1.0))
+                .text_color(col(pal().text, 1.0))
                 .child(name.to_string()),
         )
         .child(
@@ -3368,7 +3450,7 @@ fn meter(name: &'static str, val_text: String, frac: f32, color: u32) -> AnyElem
                 .flex_1()
                 .h(px(14.0))
                 .rounded(px(7.0))
-                .bg(col(INSET, 1.0))
+                .bg(col(pal().inset, 1.0))
                 .child(
                     div()
                         .h_full()
@@ -3381,7 +3463,7 @@ fn meter(name: &'static str, val_text: String, frac: f32, color: u32) -> AnyElem
             div()
                 .w(px(156.0))
                 .text_size(px(12.0))
-                .text_color(col(TEXT_SUB, 1.0))
+                .text_color(col(pal().text_sub, 1.0))
                 .child(val_text),
         )
         .into_any_element()
@@ -3441,7 +3523,7 @@ fn modal_card(
         .flex()
         .items_center()
         .justify_center()
-        .bg(col(0x0a0e16, 0.72))
+        .bg(col(pal().inset, 0.72))
         .child(
             div()
                 .w(px(if title == "원시 로그" {
@@ -3453,7 +3535,7 @@ fn modal_card(
                 .flex_col()
                 .gap_3()
                 .p_5()
-                .bg(col(CARD, 1.0))
+                .bg(col(pal().card, 1.0))
                 .border_1()
                 .border_color(col(color, 0.7))
                 .rounded(px(14.0))
@@ -3494,7 +3576,7 @@ fn status_dot(up: bool) -> AnyElement {
         }))
         .size(px(11.0))
         .rounded_full()
-        .bg(col(if up { GREEN } else { RED }, 1.0))
+        .bg(col(if up { pal().green } else { pal().red }, 1.0))
         .into_any_element()
 }
 
@@ -3510,17 +3592,43 @@ impl Render for TipView {
         div()
             .px_3()
             .py_1p5()
-            .bg(col(INSET, 1.0))
+            .bg(col(pal().inset, 1.0))
             .border_1()
-            .border_color(col(ACCENT, 0.65))
+            .border_color(col(pal().accent, 0.65))
             .rounded(px(8.0))
             .child(
                 div()
                     .text_size(px(12.0))
-                    .text_color(col(TEXT, 1.0))
+                    .text_color(col(pal().text, 1.0))
                     .child(self.text.clone()),
             )
     }
+}
+
+fn theme_chip(cx: &mut Context<Dash>, idx: u32, label: &str) -> AnyElement {
+    let cur = THEME_ID.load(Ordering::Relaxed) == idx;
+    div()
+        .id(SharedString::from(format!("theme-{idx}")))
+        .h(px(30.))
+        .flex_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .border_1()
+        .border_color(col(if cur { pal().accent } else { pal().border }, 1.))
+        .bg(col(PALETTES[idx as usize].1.accent, if cur { 0.30 } else { 0.10 }))
+        .text_color(col(pal().text, 1.))
+        .text_size(px(11.5))
+        .font_weight(FontWeight(if cur { 700. } else { 500. }))
+        .tooltip(tip(PALETTES[idx as usize].0))
+        .on_click(cx.listener(move |_, _, win, _| {
+            set_theme_id(idx);
+            win.refresh();
+        }))
+        .child(label.to_string())
+        .into_any_element()
 }
 
 fn tip(text: impl Into<String> + 'static) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
@@ -3576,6 +3684,13 @@ impl Render for Dash {
         } else {
             window.viewport_size().width
         };
+        // 사이드바 높이: row 교차축은 무한 제약을 주어 h_full이 죽어 하단부가 창 밖으로 밀려난다
+        // (v1.3.0까지 잠재 결함). 뷰포트 실측으로 definite 높이를 준다 — flex_1이 다시 작동.
+        let vh = if scale > 0.0 {
+            px(f32::from(window.viewport_size().height) / scale)
+        } else {
+            window.viewport_size().height
+        };
         let narrow = vw < px(1110.);
         let compact = self.compact_nav || narrow;
         let nav_w = if compact { 68. } else { 166. };
@@ -3621,7 +3736,7 @@ impl Render for Dash {
                 div()
                     .text_size(px(17.0))
                     .font_weight(FontWeight(800.0))
-                    .text_color(col(TEXT, 1.0))
+                    .text_color(col(pal().text, 1.0))
                     .child("Basalt 서버 관리자"),
             )
             .child(
@@ -3630,17 +3745,17 @@ impl Render for Dash {
                     .font_weight(FontWeight(700.0))
                     .px_2()
                     .py_0p5()
-                    .bg(col(PURPLE, 0.18))
-                    .text_color(col(PURPLE, 1.0))
+                    .bg(col(pal().purple, 0.18))
+                    .text_color(col(pal().purple, 1.0))
                     .rounded(px(6.0))
-                    .child("v1.3.0"),
+                    .child("v1.3.1"),
             )
             .child(status_dot(up))
             .child(
                 div()
                     .text_size(px(13.0))
                     .font_weight(FontWeight(700.0))
-                    .text_color(col(if up { GREEN } else { RED }, 1.0))
+                    .text_color(col(if up { pal().green } else { pal().red }, 1.0))
                     .child(self.status_label.clone()),
             )
             .child(
@@ -3651,7 +3766,7 @@ impl Render for Dash {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .text_size(px(12.0))
-                    .text_color(col(TEXT_SUB, 1.0))
+                    .text_color(col(pal().text_sub, 1.0))
                     .child(sub_info),
             )
             .child(
@@ -3666,11 +3781,11 @@ impl Render for Dash {
                     .flex_shrink_0()
                     .rounded_full()
                     .border_1()
-                    .border_color(col(ACCENT, 0.65))
+                    .border_color(col(pal().accent, 0.65))
                     .cursor_pointer()
                     .text_size(px(14.0))
                     .font_weight(FontWeight(700.0))
-                    .text_color(col(ACCENT, 1.0))
+                    .text_color(col(pal().accent, 1.0))
                     .child("?")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.modal = Some(Modal::Note {
@@ -3712,7 +3827,7 @@ impl Render for Dash {
                     .child(btn(
                         "b-autopath",
                         "자동 찾기".into(),
-                        ACCENT,
+                        pal().accent,
                         100.0,
                         !busy && !self.scanning,
                         cx.listener(|this, _, _, _| this.do_auto_path()),
@@ -3720,7 +3835,7 @@ impl Render for Dash {
                     .child(btn(
                         "b-apply",
                         "적용".into(),
-                        GREEN,
+                        pal().green,
                         80.0,
                         !busy && !self.scanning,
                         cx.listener(|this, _, _, _| this.do_apply_path()),
@@ -3755,7 +3870,7 @@ impl Render for Dash {
                     d.child(btn(
                         "b-hermesx",
                         "✕".into(),
-                        RED,
+                        pal().red,
                         34.0,
                         true,
                         cx.listener(|this, _, _, cx2| {
@@ -3769,12 +3884,12 @@ impl Render for Dash {
                 .child(btn(
                     "b-hermespick",
                     "폴더…".into(),
-                    ACCENT,
+                    pal().accent,
                     80.0,
                     !self.pick_pending,
                     cx.listener(|this, _, _, _| this.start_hermes_pick()),
                 ))
-                .child(btn("hermes-apply","적용".into(),GREEN,80.,true,cx.listener(|this,_,_,_|{this.apply_hermes();})))
+                .child(btn("hermes-apply","적용".into(),pal().green,80.,true,cx.listener(|this,_,_,_|{this.apply_hermes();})))
                 .into_any_element(),
         );
 
@@ -3794,21 +3909,17 @@ impl Render for Dash {
         } else {
             0
         };
-        let mut nav = div()
-            .id("navigation")
-            .w(px(nav_w))
-            .h_full()
-            .flex_shrink_0()
+        // v1.3.1: 내비 목록만 스크롤 영역으로 분리 — 하단 버튼·테마 메뉴는 항상 보이게 고정
+        let mut nav_scroll = div()
+            .id("nav-scroll")
+            .flex_1()
+            .min_h(px(0.))
             .flex()
             .flex_col()
-            .p_2()
             .gap_2()
-            .bg(col(0x101622, 1.))
-            .border_r_1()
-            .border_color(col(BORDER, 1.))
             .overflow_y_scroll();
         if !narrow {
-            nav = nav.child(btn(
+            nav_scroll = nav_scroll.child(btn(
                 "nav-toggle",
                 if compact {
                     "☰"
@@ -3816,7 +3927,7 @@ impl Render for Dash {
                     "☰   메뉴 접기"
                 }
                 .into(),
-                TEXT_SUB,
+                pal().text_sub,
                 nav_w - 18.,
                 true,
                 cx.listener(|this, _, _, _| this.compact_nav = !this.compact_nav),
@@ -3833,7 +3944,7 @@ impl Render for Dash {
         .enumerate()
         {
             let chosen = active == i;
-            nav = nav.child(
+            nav_scroll = nav_scroll.child(
                 div()
                     .id(SharedString::from(format!("nav-{i}")))
                     .h(px(42.))
@@ -3845,13 +3956,13 @@ impl Render for Dash {
                     .rounded(px(8.))
                     .cursor_pointer()
                     .bg(col(
-                        if chosen { ACCENT } else { CARD },
+                        if chosen { pal().accent } else { pal().card },
                         if chosen { 0.2 } else { 0.38 },
                     ))
-                    .text_color(col(if chosen { ACCENT } else { TEXT }, 1.))
+                    .text_color(col(if chosen { pal().accent } else { pal().text }, 1.))
                     .text_size(px(if compact { 12. } else { 13. }))
                     .font_weight(FontWeight(if chosen { 700. } else { 500. }))
-                    .hover(|d| d.bg(col(ACCENT, 0.13)))
+                    .hover(|d| d.bg(col(pal().accent, 0.13)))
                     .tooltip(tip(label))
                     .on_click(cx.listener(move |this, _, win, cx| {
                         this.select_section(i, win);
@@ -3871,12 +3982,23 @@ impl Render for Dash {
                 label.to_string()
             }
         };
-        let nav = nav
-            .child(div().flex_1().min_h(px(14.)))
+        let nav = div()
+            .id("navigation")
+            .w(px(nav_w))
+            .h(vh)
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .p_2()
+            .gap_2()
+            .bg(col(pal().sidebar, 1.))
+            .border_r_1()
+            .border_color(col(pal().border, 1.))
+            .child(nav_scroll)
             .child(btn(
                 "b-restore",
                 side("백업 복원", "복원"),
-                AMBER,
+                pal().amber,
                 nav_w - 18.,
                 !busy,
                 cx.listener(|this, _, _, _| this.open_restore()),
@@ -3884,7 +4006,7 @@ impl Render for Dash {
             .child(btn(
                 "b-openbase",
                 side("설치 폴더", "폴더"),
-                TEXT_SUB,
+                pal().text_sub,
                 nav_w - 18.,
                 true,
                 cx.listener(|this, _, _, _| this.open_base()),
@@ -3892,7 +4014,7 @@ impl Render for Dash {
             .child(btn(
                 "b-openlogs",
                 side("서버 로그 폴더", "로그"),
-                TEXT_SUB,
+                pal().text_sub,
                 nav_w - 18.,
                 true,
                 cx.listener(|this, _, _, _| this.open_logs()),
@@ -3900,11 +4022,38 @@ impl Render for Dash {
             .child(btn(
                 "b-hermes",
                 side("Hermes 실행", "AI"),
-                PURPLE,
+                pal().purple,
                 nav_w - 18.,
                 true,
                 cx.listener(|this, _, _, _| this.launch_hermes()),
-            ));
+            ))
+            .child(
+                div()
+                    .h(px(1.))
+                    .my_1()
+                    .flex_shrink_0()
+                    .bg(col(pal().border, 1.)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1()
+                    .flex_shrink_0()
+                    .text_size(px(11.))
+                    .text_color(col(pal().text_sub, 1.))
+                    .child("테마"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(theme_chip(cx, 0, "기관"))
+                    .child(theme_chip(cx, 1, "노트"))
+                    .child(theme_chip(cx, 2, "중립")),
+            );
         let adv_btn = btn(
             "toggle-adv",
             if self.adv_open {
@@ -3913,7 +4062,7 @@ impl Render for Dash {
                 "고급 설정"
             }
             .into(),
-            ACCENT,
+            pal().accent,
             130.,
             true,
             cx.listener(|this, _, _, cx| {
@@ -3935,7 +4084,7 @@ impl Render for Dash {
                 .child(btn(
                     "b-start",
                     "서버 시작".into(),
-                    GREEN,
+                    pal().green,
                     110.0,
                     !busy && !up,
                     cx.listener(|this, _, _, _| {
@@ -3947,7 +4096,7 @@ impl Render for Dash {
                 .child(btn(
                     "b-stop",
                     "중지".into(),
-                    RED,
+                    pal().red,
                     80.0,
                     !busy && up,
                     cx.listener(|this, _, _, _| {
@@ -3959,7 +4108,7 @@ impl Render for Dash {
                 .child(btn(
                     "b-restart",
                     "재시작".into(),
-                    AMBER,
+                    pal().amber,
                     90.0,
                     !busy && up,
                     cx.listener(|this, _, _, _| {
@@ -3971,7 +4120,7 @@ impl Render for Dash {
                 .child(btn(
                     "b-save",
                     "설정 저장".into(),
-                    ACCENT,
+                    pal().accent,
                     105.0,
                     !busy,
                     cx.listener(|this, _, _, _| this.do_save_only()),
@@ -3985,7 +4134,7 @@ impl Render for Dash {
             .enumerate()
             .map(|(i, r)| {
                 let mark = if r.enabled { "☑" } else { "☐" };
-                let mark_color = if r.enabled { GREEN } else { TEXT_SUB };
+                let mark_color = if r.enabled { pal().green } else { pal().text_sub };
                 let file = base_name(&r.path).to_string();
                 let alias_disp = format!("별칭  {}", r.alias);
                 div()
@@ -3994,7 +4143,7 @@ impl Render for Dash {
                     .gap_2()
                     .px_2()
                     .py_1()
-                    .bg(col(INSET, if r.enabled { 0.8 } else { 0.4 }))
+                    .bg(col(pal().inset, if r.enabled { 0.8 } else { 0.4 }))
                     .rounded(px(8.0))
                     .child(
                         div()
@@ -4021,7 +4170,7 @@ impl Render for Dash {
                                     .min_w_0()
                                     .overflow_hidden()
                                     .text_size(px(12.5))
-                                    .text_color(col(TEXT, 1.0))
+                                    .text_color(col(pal().text, 1.0))
                                     .whitespace_nowrap()
                                     .text_ellipsis()
                                     .child(file),
@@ -4036,7 +4185,7 @@ impl Render for Dash {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_size(px(12.5))
-                            .text_color(col(ACCENT, 1.0))
+                            .text_color(col(pal().accent, 1.0))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_edit(i, true, window);
@@ -4049,7 +4198,7 @@ impl Render for Dash {
                             .id(ElementId::from(SharedString::from(format!("temp{i}"))))
                             .w(px(100.0))
                             .text_size(px(12.5))
-                            .text_color(col(AMBER, 1.0))
+                            .text_color(col(pal().amber, 1.0))
                             .cursor_pointer()
                             .tooltip(tip("클릭하여 온도 수정 · 비워 두면 기본값 사용"))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -4065,7 +4214,7 @@ impl Render for Dash {
                         div()
                             .w(px(80.0))
                             .text_size(px(12.0))
-                            .text_color(col(TEXT_SUB, 1.0))
+                            .text_color(col(pal().text_sub, 1.0))
                             .child(if r.size == 0.0 {
                                 "파일 없음".into()
                             } else {
@@ -4080,7 +4229,7 @@ impl Render for Dash {
             model_children.push(
                 div()
                     .text_size(px(12.0))
-                    .text_color(col(TEXT_SUB, 1.0))
+                    .text_color(col(pal().text_sub, 1.0))
                     .child("models 폴더에서 .basalt 파일을 찾지 못했어요. 경로를 확인해주세요.")
                     .into_any_element(),
             );
@@ -4112,7 +4261,7 @@ impl Render for Dash {
                     .child(btn(
                         "b-rescan",
                         "검사".into(),
-                        ACCENT,
+                        pal().accent,
                         90.0,
                         !self.scanning,
                         cx.listener(|this, _, _, _| this.scan_deps()),
@@ -4120,22 +4269,22 @@ impl Render for Dash {
                     .child(btn(
                         "b-install",
                         "설치".into(),
-                        AMBER,
+                        pal().amber,
                         90.0,
                         !self.scanning,
                         cx.listener(|this, _, _, _| this.install_deps()),
                     ))
                     .into_any_element(),
-                multiline(&self.deps_msg, 11.5, TEXT_SUB, false),
+                multiline(&self.deps_msg, 11.5, pal().text_sub, false),
                 {
                     let dl = self.deps_lines.clone();
                     let cell = |s: &String| {
                         let c = if s.starts_with('\u{2714}') {
-                            GREEN
+                            pal().green
                         } else if s.starts_with('\u{26a0}') {
-                            AMBER
+                            pal().amber
                         } else {
-                            RED
+                            pal().red
                         };
                         div()
                             .w_full()
@@ -4278,7 +4427,7 @@ impl Render for Dash {
                         } else {
                             vision
                         },
-                        ACCENT,
+                        pal().accent,
                         150.0,
                         true,
                         cx.listener(|this, _, window, _| {
@@ -4306,7 +4455,7 @@ impl Render for Dash {
                     .map(|c| format!("{c:.0}%"))
                     .unwrap_or_else(|| "—".into()),
                 self.cpu.unwrap_or(0.0) as f32 / 100.0,
-                ACCENT,
+                pal().accent,
             ),
             meter(
                 "RAM",
@@ -4316,7 +4465,7 @@ impl Render for Dash {
                 self.ram
                     .map(|(u, t)| if t > 0.0 { (u / t) as f32 } else { 0.0 })
                     .unwrap_or(0.0),
-                AMBER,
+                pal().amber,
             ),
             meter(
                 "GPU",
@@ -4324,9 +4473,9 @@ impl Render for Dash {
                     .map(|(v, _, _)| format!("{v:.0}%"))
                     .unwrap_or_else(|| "—".into()),
                 self.gpu.map_or(0., |(v, _, _)| v as f32 / 100.),
-                PURPLE,
+                pal().purple,
             ),
-            meter("VRAM", vram_txt, vram_frac, GREEN),
+            meter("VRAM", vram_txt, vram_frac, pal().green),
             meter(
                 "Prefill",
                 if self.pf_n > 0 {
@@ -4339,7 +4488,7 @@ impl Render for Dash {
                 } else {
                     0.0
                 },
-                ACCENT,
+                pal().accent,
             ),
             meter(
                 "Decode",
@@ -4353,7 +4502,7 @@ impl Render for Dash {
                 } else {
                     0.0
                 },
-                GREEN,
+                pal().green,
             ),
         ];
 
@@ -4361,10 +4510,10 @@ impl Render for Dash {
         let now = win::now_unix();
         let snap = self.snap.clone();
         let phase_color: u32 = match snap.as_ref().map(|s| &s.phase) {
-            Some(status::Phase::Ready) => GREEN,
-            Some(status::Phase::Loading { .. }) => ACCENT,
-            Some(status::Phase::Waking) | Some(status::Phase::Handshake) | Some(status::Phase::WaitingModel) => AMBER,
-            _ => TEXT_SUB,
+            Some(status::Phase::Ready) => pal().green,
+            Some(status::Phase::Loading { .. }) => pal().accent,
+            Some(status::Phase::Waking) | Some(status::Phase::Handshake) | Some(status::Phase::WaitingModel) => pal().amber,
+            _ => pal().text_sub,
         };
         let mut stat_children: Vec<AnyElement> = Vec::new();
         {
@@ -4377,14 +4526,14 @@ impl Render for Dash {
             );
             if let Some(s) = &snap {
                 if !s.model.is_empty() {
-                    row = row.child(chip(s.model.clone(), ACCENT));
+                    row = row.child(chip(s.model.clone(), pal().accent));
                 }
                 if let Some(u) = s.uptime_s {
-                    row = row.child(chip(format!("가동 {}", status::fmt_uptime(u)), TEXT_SUB));
+                    row = row.child(chip(format!("가동 {}", status::fmt_uptime(u)), pal().text_sub));
                 }
                 row = row.child(chip(
                     format!("실행 {} · 대기 {}", s.running.unwrap_or(0), s.queued.unwrap_or(0)),
-                    if s.queued.unwrap_or(0) > 0 { AMBER } else { GREEN },
+                    if s.queued.unwrap_or(0) > 0 { pal().amber } else { pal().green },
                 ));
             }
             let age_txt = if self.last_ok_at == 0.0 {
@@ -4396,7 +4545,7 @@ impl Render for Dash {
             };
             row = row.child(chip(
                 age_txt,
-                if self.up && self.last_ok_at > 0.0 && now - self.last_ok_at <= 5.0 { GREEN } else { AMBER },
+                if self.up && self.last_ok_at > 0.0 && now - self.last_ok_at <= 5.0 { pal().green } else { pal().amber },
             ));
             stat_children.push(row.into_any_element());
         }
@@ -4417,7 +4566,7 @@ impl Render for Dash {
                 Some((_, None)) => parts.push("속도 표본 수집 중".into()),
                 None => parts.push("진행률 수치 없음 · 단계만 표시".into()),
             }
-            stat_children.push(meter("모델 로딩", parts.join("  ·  "), percent.unwrap_or(0.0) as f32 / 100.0, ACCENT));
+            stat_children.push(meter("모델 로딩", parts.join("  ·  "), percent.unwrap_or(0.0) as f32 / 100.0, pal().accent));
         }
         // 자원 추이(60초 메모리) + 센서 첫값
         {
@@ -4457,7 +4606,7 @@ impl Render for Dash {
             stat_children.push(multiline(
                 &format!("슬롯 정보를 가져오지 못했어요: {err}\n서버 상태와 자원은 계속 표시합니다."),
                 12.0,
-                AMBER,
+                pal().amber,
                 false,
             ));
         } else if self.slots.is_empty() {
@@ -4490,7 +4639,7 @@ impl Render for Dash {
         stat_children.push(btn(
             "b-diag",
             if self.diag_open { "상세 진단 ▴" } else { "상세 진단 ▾" }.into(),
-            TEXT_SUB,
+            pal().text_sub,
             120.0,
             // rc2 P1-1카드: 열람을 차단하지 않는다. 후보본은 다섯 번째 인자(enabled)가
             // false 고정이라 버튼이 회색으로 뜨고 diag_open 토글 자체가 도달 불가였다.
@@ -4535,7 +4684,7 @@ impl Render for Dash {
                 stat_children.push(lb("최근 로그에서 진단된 오류 없음"));
             }
             for (title, msg) in diags {
-                stat_children.push(multiline(&format!("{title}: {msg}"), 12.0, RED, false));
+                stat_children.push(multiline(&format!("{title}: {msg}"), 12.0, pal().red, false));
             }
             stat_children.push(lb(&format!("원본 로그 위치: {}\\logs", self.paths().base.display())));
         }
@@ -4552,7 +4701,7 @@ impl Render for Dash {
             .map(|l| {
                 div()
                     .text_size(px(12.0))
-                    .text_color(col(TEXT, 0.9))
+                    .text_color(col(pal().text, 0.9))
                     .flex_shrink_0()
                     .h(px(17.))
                     .whitespace_nowrap()
@@ -4569,7 +4718,7 @@ impl Render for Dash {
             .flex_col()
             .gap_px()
             .p_2()
-            .bg(col(INSET, 1.0))
+            .bg(col(pal().inset, 1.0))
             .rounded(px(8.0))
             .overflow_hidden()
             .font_family("Consolas")
@@ -4599,17 +4748,17 @@ impl Render for Dash {
 
         // 모달
         let overlay: Option<AnyElement> = modal.map(|m| match m {
-            Modal::RawLog { text } => modal_card("원시 로그", ACCENT, text.lines().map(|line|multiline(line,12.,TEXT,false)).collect(),
-                vec![btn("raw-folder","로그 폴더".into(),TEXT_SUB,112.,true,cx.listener(|this,_,_,_|this.open_bench_logs())),
-                btn("raw-close","닫기".into(),ACCENT,84.,true,cx.listener(|this,_,_,_|this.modal=None))]),
+            Modal::RawLog { text } => modal_card("원시 로그", pal().accent, text.lines().map(|line|multiline(line,12.,pal().text,false)).collect(),
+                vec![btn("raw-folder","로그 폴더".into(),pal().text_sub,112.,true,cx.listener(|this,_,_,_|this.open_bench_logs())),
+                btn("raw-close","닫기".into(),pal().accent,84.,true,cx.listener(|this,_,_,_|this.modal=None))]),
             Modal::Note { text } => modal_card(
                 "알림",
-                ACCENT,
+                pal().accent,
                 text.split('\n')
                     .map(|ln| {
                         div()
                             .text_size(px(13.0))
-                            .text_color(col(TEXT, 1.0))
+                            .text_color(col(pal().text, 1.0))
                             .child(ln.to_string())
                             .into_any_element()
                     })
@@ -4617,7 +4766,7 @@ impl Render for Dash {
                 vec![btn(
                     "m-ok",
                     "확인".into(),
-                    ACCENT,
+                    pal().accent,
                     90.0,
                     true,
                     cx.listener(|this, _, _, _| this.modal = None),
@@ -4625,27 +4774,27 @@ impl Render for Dash {
             ),
             Modal::Confirm { kind } => {
                 let (title, text, acc) = match kind {
-                    ConfirmKind::Start => ("시작 확인", "설정을 저장하고 서버를 시작할까요?", GREEN),
+                    ConfirmKind::Start => ("시작 확인", "설정을 저장하고 서버를 시작할까요?", pal().green),
                     ConfirmKind::Stop => (
                         "중지 확인",
                         "Basalt 서버를 중지하시겠습니까?\n이 서버로 Hermes 채팅이 구동 중이면 대화가 끊깁니다.",
-                        RED,
+                        pal().red,
                     ),
                     ConfirmKind::Restart => (
                         "재시작 확인",
                         "설정을 저장하고 서버를 재시작할까요?\n이 서버로 Hermes 채팅이 구동 중이면 대화가 끊깁니다.",
-                        RED,
+                        pal().red,
                     ),
                     ConfirmKind::SaveStrip => (
                         "주석 제거 경고",
                         "이 설정 파일에는 // 주석이 있습니다.\nGUI에서 편집해 저장하면 주석이 모두 사라집니다.\n저장 직전 원본은 자동으로 백업됩니다.\n\n그래도 저장할까요? (취소 시 파일은 그대로입니다)",
-                        AMBER,
+                        pal().amber,
                     ),
                     // v1.3.0 rc2 P0-a: 복원도 주석을 지운다 — 저장과 형평성 맞게 먼저 고지.
                     ConfirmKind::RestoreStrip => (
                         "주석 손실 고지",
                         "마지막 정상 설정으로 복원하면 현재 파일의 // 주석이 모두 사라집니다.\n현재 파일은 복원 직전 자동 백업으로 남습니다.\n\n그래도 복원할까요? (취소 시 파일은 그대로입니다)",
-                        AMBER,
+                        pal().amber,
                     ),
                 };
                 modal_card(
@@ -4655,7 +4804,7 @@ impl Render for Dash {
                         .map(|ln| {
                             div()
                                 .text_size(px(13.0))
-                                .text_color(col(TEXT, 1.0))
+                                .text_color(col(pal().text, 1.0))
                                 .child(ln.to_string())
                                 .into_any_element()
                         })
@@ -4664,7 +4813,7 @@ impl Render for Dash {
                         btn(
                             "m-cancel",
                             "취소".into(),
-                            TEXT_SUB,
+                            pal().text_sub,
                             90.0,
                             true,
                             // v1.3.0 rc2 P0-a: 확인 모달 취소는 동의 티켓도 폐기 (수용
@@ -4688,11 +4837,11 @@ impl Render for Dash {
             }
             Modal::CfgEdit { path, label } => modal_card(
                 &format!("{label} 수정"),
-                ACCENT,
+                pal().accent,
                 vec![
                     div()
                         .text_size(px(12.0))
-                        .text_color(col(TEXT_SUB, 1.0))
+                        .text_color(col(pal().text_sub, 1.0))
                         .child(format!(
                             "{path} · 비우면 기본값 사용\n{}",cfg_desc(&path)
                         ))
@@ -4704,14 +4853,14 @@ impl Render for Dash {
                         .flex()
                         .items_center()
                         .px_2()
-                        .bg(col(INSET, 1.0))
+                        .bg(col(pal().inset, 1.0))
                         .border_1()
-                        .border_color(col(ACCENT, 1.0))
+                        .border_color(col(pal().accent, 1.0))
                         .rounded(px(8.0))
                         .child(
                             div()
                                 .text_size(px(13.0))
-                                .text_color(col(TEXT, 1.0))
+                                .text_color(col(pal().text, 1.0))
                                 .child(self.displayed_input(SLOT_MODAL)),
                         )
                         .child(InputBridge {
@@ -4720,13 +4869,13 @@ impl Render for Dash {
                             slot: SLOT_MODAL,
                         })
                         .into_any_element(),
-                    multiline(if self.edit_error.is_empty(){"확인 후 ‘설정 저장’을 눌러 파일에 반영하세요."}else{&self.edit_error},12.,if self.edit_error.is_empty(){TEXT_SUB}else{RED},false),
+                    multiline(if self.edit_error.is_empty(){"확인 후 ‘설정 저장’을 눌러 파일에 반영하세요."}else{&self.edit_error},12.,if self.edit_error.is_empty(){pal().text_sub}else{pal().red},false),
                 ],
                 vec![
                     btn(
                         "m-cfg-cancel",
                         "취소".into(),
-                        TEXT_SUB,
+                        pal().text_sub,
                         90.0,
                         true,
                         cx.listener(|this, _, _, _| this.modal = None),
@@ -4734,7 +4883,7 @@ impl Render for Dash {
                     btn(
                         "m-cfg-ok",
                         "확인".into(),
-                        GREEN,
+                        pal().green,
                         90.0,
                         true,
                         cx.listener(|this, _, _, _| this.commit_edit()),
@@ -4747,11 +4896,11 @@ impl Render for Dash {
 
             } => modal_card(
                 if alias_mode { "별칭 수정" } else { "온도 수정" },
-                ACCENT,
+                pal().accent,
                 vec![
                     div()
                         .text_size(px(12.0))
-                        .text_color(col(TEXT_SUB, 1.0))
+                        .text_color(col(pal().text_sub, 1.0))
                         .child(if alias_mode {
                             "모델 별칭 · Enter로 확인, Esc로 취소"
                         } else {
@@ -4765,14 +4914,14 @@ impl Render for Dash {
                         .flex()
                         .items_center()
                         .px_2()
-                        .bg(col(INSET, 1.0))
+                        .bg(col(pal().inset, 1.0))
                         .border_1()
-                        .border_color(col(ACCENT, 1.0))
+                        .border_color(col(pal().accent, 1.0))
                         .rounded(px(8.0))
                         .child(
                             div()
                                 .text_size(px(13.0))
-                                .text_color(col(TEXT, 1.0))
+                                .text_color(col(pal().text, 1.0))
                                 .child(self.displayed_input(SLOT_MODAL)),
                         )
                         .child(InputBridge {
@@ -4781,13 +4930,13 @@ impl Render for Dash {
                             slot: SLOT_MODAL,
                         })
                         .into_any_element(),
-                    multiline(if self.edit_error.is_empty(){"확인 후 ‘설정 저장’을 눌러 파일에 반영하세요."}else{&self.edit_error},12.,if self.edit_error.is_empty(){TEXT_SUB}else{RED},false),
+                    multiline(if self.edit_error.is_empty(){"확인 후 ‘설정 저장’을 눌러 파일에 반영하세요."}else{&self.edit_error},12.,if self.edit_error.is_empty(){pal().text_sub}else{pal().red},false),
                 ],
                 vec![
                     btn(
                         "m-cancel2",
                         "취소".into(),
-                        TEXT_SUB,
+                        pal().text_sub,
                         90.0,
                         true,
                         cx.listener(|this, _, _, _| this.modal = None),
@@ -4795,7 +4944,7 @@ impl Render for Dash {
                     btn(
                         "m-ok2",
                         "확인".into(),
-                        GREEN,
+                        pal().green,
                         90.0,
                         true,
                         cx.listener(|this, _, _, _| this.commit_edit()),
@@ -4805,9 +4954,9 @@ impl Render for Dash {
             Modal::PresetDetail { code } => match self.find_preset(&code) {
                 None => modal_card(
                     "프리셋 상세",
-                    RED,
+                    pal().red,
                     vec![lb("프리셋을 찾을 수 없어요. 삭제되었을 수 있어요.")],
-                    vec![btn("m-pd-x", "닫기".into(), TEXT_SUB, 90.0, true, cx.listener(|this, _, _, _| this.modal = None))],
+                    vec![btn("m-pd-x", "닫기".into(), pal().text_sub, 90.0, true, cx.listener(|this, _, _, _| this.modal = None))],
                 ),
                 Some(p) => {
                     let fav = self.favorites.iter().any(|c| *c == p.code);
@@ -4829,25 +4978,25 @@ impl Render for Dash {
                         )),
                     ];
                     if !p.note.is_empty() {
-                        body.push(multiline(&format!("메모: {}", p.note), 12.0, TEXT_SUB, false));
+                        body.push(multiline(&format!("메모: {}", p.note), 12.0, pal().text_sub, false));
                     }
                     if !p.guide.is_empty() {
-                        body.push(multiline(&format!("안내: {}", p.guide), 12.0, TEXT_SUB, false));
+                        body.push(multiline(&format!("안내: {}", p.guide), 12.0, pal().text_sub, false));
                     }
                     if p.kind == presets::KIND_NOW && !p.personal {
-                        body.push(multiline("내장 '현재 설정'은 카탈로그 작성 당시 스냅샷입니다 — 이 PC의 실제 설정과 다를 수 있어요.", 12.0, AMBER, false));
+                        body.push(multiline("내장 '현재 설정'은 카탈로그 작성 당시 스냅샷입니다 — 이 PC의 실제 설정과 다를 수 있어요.", 12.0, pal().amber, false));
                     }
                     let code_fav = p.code.clone();
                     let code_clone = p.code.clone();
                     modal_card(
                         &format!("프리셋 상세 · {} · {}", p.kind, p.title),
-                        ACCENT,
+                        pal().accent,
                         body,
                         vec![
                             btn(
                                 "m-pd-fav",
                                 if fav { "★ 즐겨찾기 해제".into() } else { "☆ 즐겨찾기".into() },
-                                AMBER,
+                                pal().amber,
                                 130.0,
                                 true,
                                 cx.listener(move |this, _, _, _| this.toggle_fav(&code_fav)),
@@ -4855,13 +5004,13 @@ impl Render for Dash {
                             btn(
                                 "m-pd-clone",
                                 "개인 복제".into(),
-                                PURPLE,
+                                pal().purple,
                                 100.0,
                                 true,
                                 cx.listener(move |this, _, _, _| this.clone_preset(&code_clone)),
                             ),
-                            btn("m-pd-apply", "적용…".into(), GREEN, 90.0, true, cx.listener(move |this, _, _, _| this.open_preset_apply(code.clone()))),
-                            btn("m-pd-x2", "닫기".into(), TEXT_SUB, 90.0, true, cx.listener(|this, _, _, _| this.modal = None)),
+                            btn("m-pd-apply", "적용…".into(), pal().green, 90.0, true, cx.listener(move |this, _, _, _| this.open_preset_apply(code.clone()))),
+                            btn("m-pd-x2", "닫기".into(), pal().text_sub, 90.0, true, cx.listener(|this, _, _, _| this.modal = None)),
                         ],
                     )
                 }
@@ -4869,9 +5018,9 @@ impl Render for Dash {
             Modal::PresetApply { code, target } => match self.find_preset(&code) {
                 None => modal_card(
                     "프리셋 적용",
-                    RED,
+                    pal().red,
                     vec![lb("프리셋을 찾을 수 없어요.")],
-                    vec![btn("m-pa-x", "닫기".into(), TEXT_SUB, 90.0, true, cx.listener(|this, _, _, _| this.modal = None))],
+                    vec![btn("m-pa-x", "닫기".into(), pal().text_sub, 90.0, true, cx.listener(|this, _, _, _| this.modal = None))],
                 ),
                 Some(p) => {
                     let n_rows = self.rows.len();
@@ -4888,7 +5037,7 @@ impl Render for Dash {
                     let mut body: Vec<AnyElement> = vec![multiline(
                         &format!("프리셋: {} · {}", p.kind, p.title),
                         13.0,
-                        TEXT,
+                        pal().text,
                         true,
                     )];
                     body.push(
@@ -4896,13 +5045,13 @@ impl Render for Dash {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(btn("m-pa-prev", "◀".into(), TEXT_SUB, 40.0, n_rows > 1, cx.listener(move |this, _, _, _| {
+                            .child(btn("m-pa-prev", "◀".into(), pal().text_sub, 40.0, n_rows > 1, cx.listener(move |this, _, _, _| {
                                 if let Some(Modal::PresetApply { target, .. }) = &mut this.modal {
                                     *target = (*target + n_rows - 1) % n_rows.max(1);
                                 }
                             })))
-                            .child(div().flex_1().min_w_0().child(multiline(&format!("적용 대상  {target_name}"), 12.5, TEXT, false)))
-                            .child(btn("m-pa-next", "▶".into(), TEXT_SUB, 40.0, n_rows > 1, cx.listener(move |this, _, _, _| {
+                            .child(div().flex_1().min_w_0().child(multiline(&format!("적용 대상  {target_name}"), 12.5, pal().text, false)))
+                            .child(btn("m-pa-next", "▶".into(), pal().text_sub, 40.0, n_rows > 1, cx.listener(move |this, _, _, _| {
                                 if let Some(Modal::PresetApply { target, .. }) = &mut this.modal {
                                     *target = (*target + 1) % n_rows.max(1);
                                 }
@@ -4916,31 +5065,31 @@ impl Render for Dash {
                         body.push(lb(&format!("[{}] {} : {} → {}", d.zone, d.key, d.old, d.new)));
                     }
                     for w in &plan.warnings {
-                        body.push(multiline(w, 12.0, AMBER, false));
+                        body.push(multiline(w, 12.0, pal().amber, false));
                     }
-                    body.push(multiline("편집 초안에만 반영됩니다 — '설정 저장'을 누르기 전까지는 파일에 쓰지 않습니다.", 12.0, GREEN, false));
+                    body.push(multiline("편집 초안에만 반영됩니다 — '설정 저장'을 누르기 전까지는 파일에 쓰지 않습니다.", 12.0, pal().green, false));
                     let code_ok = p.code.clone();
                     modal_card(
                         "프리셋 적용 · 변경 전후 비교",
-                        GREEN,
+                        pal().green,
                         body,
                         vec![
-                            btn("m-pa-cancel", "취소".into(), TEXT_SUB, 90.0, true, cx.listener(|this, _, _, _| this.modal = None)),
-                            btn("m-pa-ok", "초안에 반영".into(), GREEN, 120.0, !self.rows.is_empty(), cx.listener(move |this, _, _, _| this.apply_preset_now(&code_ok, t))),
+                            btn("m-pa-cancel", "취소".into(), pal().text_sub, 90.0, true, cx.listener(|this, _, _, _| this.modal = None)),
+                            btn("m-pa-ok", "초안에 반영".into(), pal().green, 120.0, !self.rows.is_empty(), cx.listener(move |this, _, _, _| this.apply_preset_now(&code_ok, t))),
                         ],
                     )
                 }
             },
             Modal::PresetSave => modal_card(
                 "개인 프리셋 저장",
-                PURPLE,
+                pal().purple,
                 vec![
                     div().flex().gap_2().items_center()
-                        .child(btn("save-prev", "◀".into(), TEXT_SUB, 40.0, rows.len()>1, cx.listener(|this,_,_,_| {
+                        .child(btn("save-prev", "◀".into(), pal().text_sub, 40.0, rows.len()>1, cx.listener(|this,_,_,_| {
                             this.p_target=(this.p_target+this.rows.len()-1)%this.rows.len();
                         })))
                         .child(div().flex_1().min_w_0().child(lb(&format!("대상  {}", rows.get(self.p_target).map(|r| base_name(&r.path)).unwrap_or("미선택")))))
-                        .child(btn("save-next", "▶".into(), TEXT_SUB, 40.0, rows.len()>1, cx.listener(|this,_,_,_| {
+                        .child(btn("save-next", "▶".into(), pal().text_sub, 40.0, rows.len()>1, cx.listener(|this,_,_,_| {
                             this.p_target=(this.p_target+1)%this.rows.len();
                         }))).into_any_element(),
                     lb("선택한 모델의 초안을 개인 프리셋으로 저장합니다."),
@@ -4951,14 +5100,14 @@ impl Render for Dash {
                         .flex()
                         .items_center()
                         .px_2()
-                        .bg(col(INSET, 1.0))
+                        .bg(col(pal().inset, 1.0))
                         .border_1()
-                        .border_color(col(ACCENT, 1.0))
+                        .border_color(col(pal().accent, 1.0))
                         .rounded(px(8.0))
                         .child(
                             div()
                                 .text_size(px(13.0))
-                                .text_color(col(TEXT, 1.0))
+                                .text_color(col(pal().text, 1.0))
                                 .child(self.displayed_input(SLOT_MODAL)),
                         )
                         .child(InputBridge {
@@ -4967,11 +5116,11 @@ impl Render for Dash {
                             slot: SLOT_MODAL,
                         })
                         .into_any_element(),
-                    multiline(if self.edit_error.is_empty() {"이름을 입력하고 Enter로 확인하세요 (1~60자)."} else { &self.edit_error },12.,if self.edit_error.is_empty(){TEXT_SUB}else{RED},false),
+                    multiline(if self.edit_error.is_empty() {"이름을 입력하고 Enter로 확인하세요 (1~60자)."} else { &self.edit_error },12.,if self.edit_error.is_empty(){pal().text_sub}else{pal().red},false),
                 ],
                 vec![
-                    btn("m-ps-cancel", "취소".into(), TEXT_SUB, 90.0, true, cx.listener(|this, _, _, _| this.modal = None)),
-                    btn("m-ps-ok", "저장".into(), PURPLE, 90.0, true, cx.listener(|this, _, _, _| this.commit_edit())),
+                    btn("m-ps-cancel", "취소".into(), pal().text_sub, 90.0, true, cx.listener(|this, _, _, _| this.modal = None)),
+                    btn("m-ps-ok", "저장".into(), pal().purple, 90.0, true, cx.listener(|this, _, _, _| this.commit_edit())),
                 ],
             ),
             Modal::Restore { sel } => {
@@ -5000,12 +5149,12 @@ impl Render for Dash {
                             .py_1()
                             .cursor_pointer()
                             .rounded(px(6.0))
-                            .bg(if i == sel { col(GREEN, 0.15) } else { col(INSET, 0.4) })
+                            .bg(if i == sel { col(pal().green, 0.15) } else { col(pal().inset, 0.4) })
                             .on_click(cx.listener(move |this, _, _, _| this.modal = Some(Modal::Restore { sel: i })))
                             .child(
                                 div()
                                     .text_size(px(12.0))
-                                    .text_color(if i == sel { col(GREEN, 1.0) } else { col(TEXT, 0.85) })
+                                    .text_color(if i == sel { col(pal().green, 1.0) } else { col(pal().text, 0.85) })
                                     .child(format!(
                                         "{}{name}{}",
                                         if i == sel { "▶ " } else { "   " },
@@ -5024,7 +5173,7 @@ impl Render for Dash {
                         body.push(div().h(px(6.0)).into_any());
                         let na = pa.file_name().unwrap_or_default().to_string_lossy().to_string();
                         let nb = pb.file_name().unwrap_or_default().to_string_lossy().to_string();
-                        body.push(multiline(&format!("비교 — A: {na}  /  B: {nb}"), 12.0, PURPLE, false));
+                        body.push(multiline(&format!("비교 — A: {na}  /  B: {nb}"), 12.0, pal().purple, false));
                         match (
                             fs::read_to_string(pa).ok().and_then(|t| cfgjson::parse_json(&t).ok()),
                             fs::read_to_string(pb).ok().and_then(|t| cfgjson::parse_json(&t).ok()),
@@ -5041,23 +5190,23 @@ impl Render for Dash {
                                     body.push(lb(&format!("… 외 {}건", diff.len() - 10)));
                                 }
                             }
-                            _ => body.push(multiline("한쪽 백업을 읽을 수 없어 비교할 수 없어요.", 12.0, AMBER, false)),
+                            _ => body.push(multiline("한쪽 백업을 읽을 수 없어 비교할 수 없어요.", 12.0, pal().amber, false)),
                         }
                     }
                 }
                 if let Some(note) = &self.kept_note {
-                    body.push(multiline(note, 12.0, GREEN, false));
+                    body.push(multiline(note, 12.0, pal().green, false));
                 }
                 modal_card(
                     "이전 설정 복원",
-                    AMBER,
+                    pal().amber,
                     body,
                     vec![
-                        btn("m-rs-cancel", "닫기".into(), TEXT_SUB, 90.0, true, cx.listener(|this, _, _, _| {
+                        btn("m-rs-cancel", "닫기".into(), pal().text_sub, 90.0, true, cx.listener(|this, _, _, _| {
                             this.modal = None;
                             this.reset_restore_view();
                         })),
-                        btn("m-rs-all", if self.bak_all { "최근 10개" } else { "전체 보기" }.into(), TEXT_SUB, 110.0, has_sel, cx.listener(|this, _, _, _| {
+                        btn("m-rs-all", if self.bak_all { "최근 10개" } else { "전체 보기" }.into(), pal().text_sub, 110.0, has_sel, cx.listener(|this, _, _, _| {
                             this.bak_all = !this.bak_all;
                             // rc2 P1-2 재검증: 접은 뒤 선택이 최근 10개 밖이면
                             // 마지막 가시 항목으로 조임 — 안 보이는 선택을 조작하는
@@ -5068,10 +5217,10 @@ impl Render for Dash {
                                 }
                             }
                         })),
-                        btn("m-rs-a", "A로 비교".into(), PURPLE, 100.0, has_sel, cx.listener(move |this, _, _, _| this.bak_a = Some(sel))),
-                        btn("m-rs-b", "B로 비교".into(), PURPLE, 100.0, has_sel, cx.listener(move |this, _, _, _| this.bak_b = Some(sel))),
-                        btn("m-rs-keep", "보관함 이동".into(), BLUE, 120.0, has_sel, cx.listener(move |this, _, _, _| this.modal = Some(Modal::Archive { idx: sel }))),
-                        btn("m-rs-ok", "선택 백업 복원".into(), AMBER, 150.0, has_sel, cx.listener(move |this, _, _, _| this.restore_now(sel))),
+                        btn("m-rs-a", "A로 비교".into(), pal().purple, 100.0, has_sel, cx.listener(move |this, _, _, _| this.bak_a = Some(sel))),
+                        btn("m-rs-b", "B로 비교".into(), pal().purple, 100.0, has_sel, cx.listener(move |this, _, _, _| this.bak_b = Some(sel))),
+                        btn("m-rs-keep", "보관함 이동".into(), pal().blue, 120.0, has_sel, cx.listener(move |this, _, _, _| this.modal = Some(Modal::Archive { idx: sel }))),
+                        btn("m-rs-ok", "선택 백업 복원".into(), pal().amber, 150.0, has_sel, cx.listener(move |this, _, _, _| this.restore_now(sel))),
                     ],
                 )
             }
@@ -5084,16 +5233,16 @@ impl Render for Dash {
                     .unwrap_or_default();
                 modal_card(
                     "백업 보관함 이동",
-                    BLUE,
+                    pal().blue,
                     vec![multiline(
                         &format!("{name}\n\n이 백업을 보관함 폴더로 옮깁니다.\n파일이 삭제되지는 않고, 보관함에서 언제든 다시 찾을 수 있습니다.\n(자동 삭제는 이 GUI가 하지 않아요)"),
                         12.5,
-                        TEXT,
+                        pal().text,
                         false,
                     )],
                     vec![
-                        btn("m-ar-cancel", "취소".into(), TEXT_SUB, 90.0, true, cx.listener(move |this, _, _, _| this.modal = Some(Modal::Restore { sel: idx }))),
-                        btn("m-ar-ok", "보관함으로 이동".into(), PURPLE, 150.0, true, cx.listener(move |this, _, _, _| this.archive_now(idx))),
+                        btn("m-ar-cancel", "취소".into(), pal().text_sub, 90.0, true, cx.listener(move |this, _, _, _| this.modal = Some(Modal::Restore { sel: idx }))),
+                        btn("m-ar-ok", "보관함으로 이동".into(), pal().purple, 150.0, true, cx.listener(move |this, _, _, _| this.archive_now(idx))),
                     ],
                 )
             }
@@ -5107,7 +5256,7 @@ impl Render for Dash {
                     body.push(multiline(
                         "반영할 제안이 없어요 (허용 목록 밖이거나 현재 값과 같아요).",
                         12.0,
-                        AMBER,
+                        pal().amber,
                         false,
                     ));
                 }
@@ -5123,11 +5272,11 @@ impl Render for Dash {
                 }
                 modal_card(
                     &format!("최적화 제안 반영 · {}건", plan.len()),
-                    PURPLE,
+                    pal().purple,
                     body,
                     vec![
-                        btn("m-op-cancel", "취소".into(), TEXT_SUB, 90.0, true, cx.listener(|this, _, _, _| this.modal = None)),
-                        btn("m-op-ok", "초안에 반영".into(), PURPLE, 130.0, !plan.is_empty(), cx.listener(|this, _, _, _| this.apply_optimize())),
+                        btn("m-op-cancel", "취소".into(), pal().text_sub, 90.0, true, cx.listener(|this, _, _, _| this.modal = None)),
+                        btn("m-op-ok", "초안에 반영".into(), pal().purple, 130.0, !plan.is_empty(), cx.listener(|this, _, _, _| this.apply_optimize())),
                     ],
                 )
             }
@@ -5137,7 +5286,7 @@ impl Render for Dash {
                     Some(lg) => vec![
                         lb(&format!("기록: {} · {}", lg.why, lg.stamp())),
                         lb("복원 직전 현재 설정은 백업으로 남습니다 (삭제 없음). 디스크 파일이 파손된 상태면 파손본을 .broken-…로 보존하고 긴급 복귀합니다."),
-                        multiline("복원 후 '서버 재시작'부터 적용됩니다.", 12.0, AMBER, false),
+                        multiline("복원 후 '서버 재시작'부터 적용됩니다.", 12.0, pal().amber, false),
                     ],
                     None => vec![lb("아직 기록이 없어요 — 설정 저장 후 서버가 응답하면 그때부터 기록됩니다.")],
                 };
@@ -5147,7 +5296,7 @@ impl Render for Dash {
                     if diff.is_empty() {
                         body.push(lb("현재 설정은 정상 기록과 같습니다 (변경점 없음)."));
                     } else {
-                        body.push(multiline(&format!("변경점 {}건 (정상 → 현재):", diff.len()), 12.0, AMBER, false));
+                        body.push(multiline(&format!("변경점 {}건 (정상 → 현재):", diff.len()), 12.0, pal().amber, false));
                         for (k, o, n) in diff.iter().take(8) {
                             body.push(lb(&format!("{k}: {o} → {n}")));
                         }
@@ -5158,11 +5307,11 @@ impl Render for Dash {
                 }
                 modal_card(
                     "마지막 정상 설정 복원",
-                    AMBER,
+                    pal().amber,
                     body,
                     vec![
-                        btn("m-lg-cancel", "취소".into(), TEXT_SUB, 90.0, true, cx.listener(|this, _, _, _| this.modal = None)),
-                        btn("m-lg-ok", "복원".into(), AMBER, 110.0, self.last_good.is_some(), cx.listener(|this, _, _, _| this.restore_last_good())),
+                        btn("m-lg-cancel", "취소".into(), pal().text_sub, 90.0, true, cx.listener(|this, _, _, _| this.modal = None)),
+                        btn("m-lg-ok", "복원".into(), pal().amber, 110.0, self.last_good.is_some(), cx.listener(|this, _, _, _| this.restore_last_good())),
                     ],
                 )
             }
@@ -5209,7 +5358,7 @@ impl Render for Dash {
                         .gap_2()
                         .px_2()
                         .py_1()
-                        .bg(col(INSET, 0.5))
+                        .bg(col(pal().inset, 0.5))
                         .rounded(px(6.0))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx2| {
@@ -5225,7 +5374,7 @@ impl Render for Dash {
                             div()
                                 .flex_1()
                                 .text_size(px(12.0))
-                                .text_color(col(TEXT, 1.0))
+                                .text_color(col(pal().text, 1.0))
                                 .child(lbl),
                         )
                         .child(
@@ -5243,19 +5392,19 @@ impl Render for Dash {
                                 .py_0p5()
                                 .border_1()
                                 .border_color(if is_bool {
-                                    col(GREEN, 0.0)
+                                    col(pal().green, 0.0)
                                 } else {
-                                    col(ACCENT, 0.7)
+                                    col(pal().accent, 0.7)
                                 })
                                 .rounded(px(6.0))
                                 .bg(col(
-                                    if is_bool { INSET } else { ACCENT },
+                                    if is_bool { pal().inset } else { pal().accent },
                                     if is_bool { 0.5 } else { 0.12 },
                                 ))
                                 .child(
                                     div()
                                         .text_size(px(12.0))
-                                        .text_color(col(if is_bool { GREEN } else { ACCENT }, 1.0))
+                                        .text_color(col(if is_bool { pal().green } else { pal().accent }, 1.0))
                                         .child(if is_bool { show } else { format!("{show} ✎") }),
                                 ),
                         )
@@ -5319,7 +5468,7 @@ impl Render for Dash {
                 row1 = row1.child(pbtn(
                     format!("pkind::{name}"),
                     (*name).to_string(),
-                    ACCENT,
+                    pal().accent,
                     self.p_filter.kind == i,
                     cx.listener(move |this, _, _, _| this.p_filter.kind = i),
                 ));
@@ -5327,7 +5476,7 @@ impl Render for Dash {
             row1 = row1.child(pbtn(
                 "pfav-only".into(),
                 "★ 즐겨찾기".into(),
-                AMBER,
+                pal().amber,
                 self.p_filter.fav,
                 cx.listener(|this, _, _, _| this.p_filter.fav = !this.p_filter.fav),
             ));
@@ -5368,7 +5517,7 @@ impl Render for Dash {
                 filter_bar = filter_bar.child(pbtn(
                     format!("filter-{id}"),
                     format!("{label}  {display}  {}", if open { "▴" } else { "▾" }),
-                    if open || *cur != 0 { ACCENT } else { TEXT_SUB },
+                    if open || *cur != 0 { pal().accent } else { pal().text_sub },
                     open || *cur != 0,
                     cx.listener(move |this, _, window, cx| {
                         this.focus = None;
@@ -5384,7 +5533,7 @@ impl Render for Dash {
                     .child(pbtn(
                         "filter-reset".into(),
                         "초기화".into(),
-                        TEXT_SUB,
+                        pal().text_sub,
                         false,
                         cx.listener(|this, _, _, _| {
                             this.p_filter = presets::Filters::default();
@@ -5435,16 +5584,16 @@ impl Render for Dash {
                             .text_size(px(13.))
                             .text_color(col(
                                 if i == current {
-                                    ACCENT
+                                    pal().accent
                                 } else if count == 0 {
-                                    TEXT_SUB
+                                    pal().text_sub
                                 } else {
-                                    TEXT
+                                    pal().text
                                 },
                                 1.,
                             ))
-                            .bg(col(ACCENT, if i == current { 0.15 } else { 0. }))
-                            .hover(|d| d.bg(col(ACCENT, 0.12)))
+                            .bg(col(pal().accent, if i == current { 0.15 } else { 0. }))
+                            .hover(|d| d.bg(col(pal().accent, 0.12)))
                             .child(if i == current { "✓" } else { " " })
                             .child(value)
                             .child(div().flex_1())
@@ -5461,7 +5610,7 @@ impl Render for Dash {
                         .flex()
                         .flex_col()
                         .flex_shrink_0()
-                        .bg(col(INSET, 0.85))
+                        .bg(col(pal().inset, 0.85))
                         .rounded(px(8.))
                         .p_2()
                         .gap_1()
@@ -5510,7 +5659,7 @@ impl Render for Dash {
                         .child(pbtn(
                             format!("pfav::{code_fav}"),
                             if fav { "★".into() } else { "☆".into() },
-                            if fav { AMBER } else { TEXT_SUB },
+                            if fav { pal().amber } else { pal().text_sub },
                             fav,
                             cx.listener(move |this, _, _, _| this.toggle_fav(&code_fav)),
                         ))
@@ -5524,7 +5673,7 @@ impl Render for Dash {
                                     div()
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight(600.0))
-                                        .text_color(col(TEXT, 1.0))
+                                        .text_color(col(pal().text, 1.0))
                                         .child(format!("{} · {}{snap}", p.kind, p.title)),
                                 )
                                 .child(lb(&format!("{} · {}", p.model, p.pack))),
@@ -5541,7 +5690,7 @@ impl Render for Dash {
                         .child(btn(
                             format!("b-pdetail-{}", p.code),
                             "상세".into(),
-                            ACCENT,
+                            pal().accent,
                             58.0,
                             true,
                             cx.listener(move |this, _, _, _| {
@@ -5553,7 +5702,7 @@ impl Render for Dash {
                         .child(btn(
                             format!("b-papply-{}", p.code),
                             "적용".into(),
-                            GREEN,
+                            pal().green,
                             58.0,
                             true,
                             cx.listener(move |this, _, _, _| {
@@ -5583,7 +5732,7 @@ impl Render for Dash {
                     .child(btn(
                         "b-psave",
                         "현재 초안을 개인 저장".into(),
-                        PURPLE,
+                        pal().purple,
                         175.0,
                         true,
                         cx.listener(|this, _, window, _| this.open_personal_save(window)),
@@ -5591,7 +5740,7 @@ impl Render for Dash {
                     .child(btn(
                         "b-pimp",
                         "JSON 가져오기".into(),
-                        TEXT_SUB,
+                        pal().text_sub,
                         120.0,
                         true,
                         cx.listener(|this, _, _, _| {
@@ -5601,7 +5750,7 @@ impl Render for Dash {
                     .child(btn(
                         "b-pexp",
                         "개인 프리셋 내보내기".into(),
-                        TEXT_SUB,
+                        pal().text_sub,
                         165.0,
                         true,
                         cx.listener(|this, _, _, _| this.export_personal()),
@@ -5626,21 +5775,21 @@ impl Render for Dash {
                 .child(pbtn(
                     "hwmode0".into(),
                     "이 PC 자동 감지".into(),
-                    if !self.hw_manual { ACCENT } else { TEXT_SUB },
+                    if !self.hw_manual { pal().accent } else { pal().text_sub },
                     !self.hw_manual,
                     cx.listener(|this, _, _, _| this.hw_manual = false),
                 ))
                 .child(pbtn(
                     "hwmode1".into(),
                     "다른 PC 수동 입력".into(),
-                    if self.hw_manual { ACCENT } else { TEXT_SUB },
+                    if self.hw_manual { pal().accent } else { pal().text_sub },
                     self.hw_manual,
                     cx.listener(|this, _, _, _| this.hw_manual = true),
                 ))
                 .child(btn(
                     "b-hwscan",
                     "재감지".into(),
-                    if self.hw_manual { TEXT_SUB } else { GREEN },
+                    if self.hw_manual { pal().text_sub } else { pal().green },
                     78.0,
                     !self.hw_manual,
                     cx.listener(|this, _, _, _| this.re_hw()),
@@ -5745,7 +5894,7 @@ impl Render for Dash {
                                 1 => "sm_89 (Ada)".to_string(),
                                 _ => "확인 불가".to_string(),
                             },
-                            AMBER,
+                            pal().amber,
                             true,
                             cx.listener(|this, _, _, _| this.hw_arch = (this.hw_arch + 1) % 3),
                         )),
@@ -5825,7 +5974,7 @@ impl Render for Dash {
                 goal_row = goal_row.child(pbtn(
                     format!("hwg{i}"),
                     (*name).to_string(),
-                    if active { ACCENT } else { TEXT_SUB },
+                    if active { pal().accent } else { pal().text_sub },
                     active,
                     cx.listener(move |this, _, _, _| this.hw_goal = i),
                 ));
@@ -5849,7 +5998,7 @@ impl Render for Dash {
                 ch.push(multiline(
                     &format!("수동 사양을 읽을 수 없어요 — {e}"),
                     12.0,
-                    RED,
+                    pal().red,
                     false,
                 ));
             } else {
@@ -5889,7 +6038,7 @@ impl Render for Dash {
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight(600.0))
                                             .text_color(col(
-                                                if v.fit == hw::Fit::Ok { TEXT } else { AMBER },
+                                                if v.fit == hw::Fit::Ok { pal().text } else { pal().amber },
                                                 1.0,
                                             ))
                                             .child(head),
@@ -5899,9 +6048,9 @@ impl Render for Dash {
                                         &reasons,
                                         11.5,
                                         if v.fit == hw::Fit::Ok {
-                                            TEXT_SUB
+                                            pal().text_sub
                                         } else {
-                                            AMBER
+                                            pal().amber
                                         },
                                         false,
                                     )),
@@ -5909,7 +6058,7 @@ impl Render for Dash {
                             .child(btn(
                                 format!("b-hdet-{}", p.code),
                                 "상세".into(),
-                                ACCENT,
+                                pal().accent,
                                 58.0,
                                 true,
                                 cx.listener(move |this, _, _, _| {
@@ -5921,7 +6070,7 @@ impl Render for Dash {
                             .child(btn(
                                 format!("b-happ-{}", p.code),
                                 "적용".into(),
-                                GREEN,
+                                pal().green,
                                 58.0,
                                 true,
                                 cx.listener(move |this, _, _, _| {
@@ -5944,7 +6093,7 @@ impl Render for Dash {
                             } else {
                                 format!("제외 {n_ex}개 · 사유 보기")
                             },
-                            RED,
+                            pal().red,
                             self.hw_show_excl,
                             cx.listener(|this, _, _, _| this.hw_show_excl = !this.hw_show_excl),
                         ))
@@ -5996,7 +6145,7 @@ impl Render for Dash {
                     .child(btn(
                         "b-btool",
                         tool_lbl,
-                        if self.bench_tool == 1 { PURPLE } else { ACCENT },
+                        if self.bench_tool == 1 { pal().purple } else { pal().accent },
                         245.0,
                         true,
                         cx.listener(|this, _, _, _| this.bench_tool = (this.bench_tool + 1) % 2),
@@ -6004,7 +6153,7 @@ impl Render for Dash {
                     .child(btn(
                         "b-bmodel",
                         model_lbl,
-                        TEXT_SUB,
+                        pal().text_sub,
                         320.0,
                         self.rows.len() > 1,
                         cx.listener(|this, _, _, _| {
@@ -6118,7 +6267,7 @@ impl Render for Dash {
                             "실측 실행 (이 PC)"
                         }
                         .into(),
-                        GREEN,
+                        pal().green,
                         175.0,
                         self.bench_run.is_none()
                             && !busy
@@ -6131,7 +6280,7 @@ impl Render for Dash {
                     .child(btn(
                         "b-bcancel",
                         "취소".into(),
-                        RED,
+                        pal().red,
                         80.0,
                         self.bench_run.is_some(),
                         cx.listener(|this, _, _, _| this.cancel_bench()),
@@ -6139,7 +6288,7 @@ impl Render for Dash {
                     .child(btn(
                         "b-blogs",
                         "측정 로그 폴더".into(),
-                        TEXT_SUB,
+                        pal().text_sub,
                         124.0,
                         true,
                         cx.listener(|this, _, _, _| this.open_bench_logs()),
@@ -6147,7 +6296,7 @@ impl Render for Dash {
                     .child(btn(
                         "b-bopt",
                         "probe 제안 반영…".into(),
-                        PURPLE,
+                        pal().purple,
                         165.0,
                         !busy,
                         cx.listener(|this, _, _, _| this.open_optimize_modal()),
@@ -6158,7 +6307,7 @@ impl Render for Dash {
                 ch.push(multiline(
                     "서버가 실행 중이거나 포트가 사용 중입니다. 서버를 사용하는 작업이 끝난 뒤 중지하고 측정하세요.",
                     12.0,
-                    RED,
+                    pal().red,
                     false,
                 ));
             }
@@ -6174,12 +6323,12 @@ impl Render for Dash {
                         .id("bench-console")
                         .w_full()
                         .flex_shrink_0()
-                        .bg(col(INSET, 0.65))
+                        .bg(col(pal().inset, 0.65))
                         .rounded(px(8.))
                         .p_3()
                         .max_h(px(180.))
                         .overflow_y_scroll()
-                        .child(multiline(&self.bench_out, 12., TEXT_SUB, false))
+                        .child(multiline(&self.bench_out, 12., pal().text_sub, false))
                         .into_any_element(),
                 );
             }
@@ -6202,7 +6351,7 @@ impl Render for Dash {
                             .items_center()
                             .gap_2()
                             .rounded(px(8.))
-                            .bg(col(INSET, 0.75))
+                            .bg(col(pal().inset, 0.75))
                             .p_2()
                             .flex_shrink_0()
                             .child(
@@ -6223,14 +6372,14 @@ impl Render for Dash {
                                     .child(multiline(
                                         &summary,
                                         13.,
-                                        if e.ok() { GREEN } else { AMBER },
+                                        if e.ok() { pal().green } else { pal().amber },
                                         true,
                                     )),
                             )
                             .child(btn(
                                 format!("raw-{idx}"),
                                 "원시 로그 보기".into(),
-                                ACCENT,
+                                pal().accent,
                                 128.,
                                 !e.raw_tail.is_empty(),
                                 cx.listener(move |this, _, _, _| this.show_raw(idx)),
@@ -6271,7 +6420,7 @@ impl Render for Dash {
                 ch.push(multiline(
                     "현재 설정 파일이 파손돼 있어요 — 아래 복원 버튼이 긴급 복귀로 처리합니다 (파손 파일은 .broken-…로 보존, 삭제 없음).",
                     12.0,
-                    RED,
+                    pal().red,
                     false,
                 ));
             }
@@ -6283,7 +6432,7 @@ impl Render for Dash {
                     .child(btn(
                         "b-lgood",
                         "마지막 정상 설정 복원…".into(),
-                        AMBER,
+                        pal().amber,
                         215.0,
                         self.last_good.is_some(),
                         cx.listener(|this, _, _, _| this.modal = Some(Modal::LastGoodRestore)),
@@ -6371,8 +6520,8 @@ impl Render for Dash {
         div()
             .relative()
             .size_full()
-            .bg(col(BG, 1.0))
-            .text_color(col(TEXT, 1.0))
+            .bg(col(pal().bg, 1.0))
+            .text_color(col(pal().text, 1.0))
             // 모달과 본문에 공통으로 키보드 이벤트를 전달한다.
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let ks = ev.keystroke.clone();
@@ -6403,7 +6552,7 @@ fn main() {
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Basalt 서버 관리자 v1.3.0")),
+                    title: Some(SharedString::from("Basalt 서버 관리자 v1.3.1")),
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(980.0), px(680.0))),

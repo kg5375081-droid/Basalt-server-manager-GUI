@@ -227,9 +227,9 @@ pub enum Warn {
 impl Warn {
     pub fn color(&self) -> u32 {
         match self {
-            Warn::Ok => super::GREEN,
-            Warn::Watch => super::AMBER,
-            Warn::Near | Warn::Over => super::RED,
+            Warn::Ok => super::pal().green,
+            Warn::Watch => super::pal().amber,
+            Warn::Near | Warn::Over => super::pal().red,
         }
     }
     pub fn label(&self) -> &'static str {
