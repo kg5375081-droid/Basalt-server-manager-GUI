@@ -3610,7 +3610,8 @@ fn theme_chip(cx: &mut Context<Dash>, idx: u32, label: &str) -> AnyElement {
     div()
         .id(SharedString::from(format!("theme-{idx}")))
         .h(px(30.))
-        .flex_1()
+        .w(px(40.))
+        .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
@@ -4046,8 +4047,11 @@ impl Render for Dash {
                     .child("테마"),
             )
             .child(
+                // GPUI flex 행은 항목을 컨테이너 폭으로 축소하지 않는다 — 고정폭 + 절상으로
+                // 좁은 창/컴팩트 모드에서도 구분선을 넘지 않고 줄바꿈된다 (v1.3.1a).
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_1()
                     .flex_shrink_0()
                     .child(theme_chip(cx, 0, "기관"))
