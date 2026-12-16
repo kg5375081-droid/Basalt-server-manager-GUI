@@ -3749,7 +3749,7 @@ impl Render for Dash {
                     .bg(col(pal().purple, 0.18))
                     .text_color(col(pal().purple, 1.0))
                     .rounded(px(6.0))
-                    .child("v1.3.1"),
+                    .child("v1.3.1a"),
             )
             .child(status_dot(up))
             .child(
@@ -6556,7 +6556,7 @@ fn main() {
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Basalt 서버 관리자 v1.3.1")),
+                    title: Some(SharedString::from("Basalt 서버 관리자 v1.3.1a")),
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(980.0), px(680.0))),
