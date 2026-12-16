@@ -685,7 +685,7 @@ pub struct Dash {
     favorites: Vec<String>,
     p_filter: presets::Filters,
     filter_menu: Option<usize>,
-    compact_nav: bool,
+    nav_collapsed: bool,
     p_target: usize,
     backups: Vec<PathBuf>,
     tools_open: bool,
@@ -825,6 +825,11 @@ impl Dash {
         {
             THEME_ID.store(t.min(2), Ordering::Relaxed);
         }
+        // v1.3.1b: 사이드바 접힘(아이콘 레일) 상태 복원
+        let nav_collapsed = settings
+            .get("nav_collapsed")
+            .and_then(Value::as_str)
+            == Some("1");
         let saved = settings
             .get("root")
             .and_then(Value::as_str)
@@ -935,7 +940,7 @@ impl Dash {
             favorites,
             p_filter: presets::Filters::default(),
             filter_menu: None,
-            compact_nav: false,
+            nav_collapsed,
             p_target: 0,
             backups: Vec::new(),
             original: cfg.clone(),
@@ -3021,7 +3026,9 @@ fn btn(
         .id(ElementId::from(SharedString::from(format!(
             "{id}::{label}::{enabled}"
         ))))
-        .w(px(width))
+        // v1.3.1b: width <= 0 은 부모 폭 채움(w_full) — 사이드바 비율 폭과 호환
+        .when(width > 0., |d| d.w(px(width)))
+        .when(width <= 0., |d| d.w_full())
         .flex_shrink_0()
         .h(px(36.0))
         .flex()
@@ -3669,7 +3676,7 @@ impl Render for Dash {
         if self.focus_try == 2 && self.focus.is_none() && self.modal.is_none() {
             window.focus(&self.root_focus);
         }
-        // [vw는 narrow 휴리스틱 전용 — 레이아웃 폭 사용 금지]
+        // [vw 파생 절대폭 금지 — 레이아웃 폭은 전부 부모 실측 채움]
         // gpui 0.2.2(Windows)는 viewport_size()를 DPI와 무관하게 물리 px로 반환하고,
         // 렌더 배율은 최대화/복원/DPI 이벤트 직후 창 배율(여기 1.25)과 1.0 사이에서
         // 흔들린다(C5 실측: 복원 직후 콘텐츠가 폭의 80%=1/1.25만 채우고 우측·하단이
@@ -3677,14 +3684,9 @@ impl Render for Dash {
         // 따라서 vw에서 파생된 어떤 레이아웃 절대폭도 렌더 배율 상태에 따라 깨진다 —
         // 미보정은 ×배율 초과 넘침(v1.2.0), ÷배율 보정은 렌더 1.0 상태에서 흰 띠(v1.2.1).
         // 정답은 계산이 아니라 절대폭 의존 제거: 루트는 size_full(), 카드는 부모
-        // 실측 채움(w_full/flex_1 + max_w 상한)을 쓴다. vw 잔존은 드로어 자동접힘
-        // 판단뿐이며 틀려도 접힘 판단만 어긋나고 넘침/흰 띠는 발생하지 않는다.
+        // 실측 채움(w_full/flex_1 + max_w 상한)을 쓴다. v1.3.1b부터는 vw 자체를
+        // 쓰지 않는다 — 사이드바는 % 비율(min/max 클램프) + 사용자 접힘으로 대응한다.
         let scale = window.scale_factor();
-        let vw = if scale > 0.0 {
-            px(f32::from(window.viewport_size().width) / scale)
-        } else {
-            window.viewport_size().width
-        };
         // 사이드바 높이: row 교차축은 무한 제약을 주어 h_full이 죽어 하단부가 창 밖으로 밀려난다
         // (v1.3.0까지 잠재 결함). 뷰포트 실측으로 definite 높이를 준다 — flex_1이 다시 작동.
         let vh = if scale > 0.0 {
@@ -3692,9 +3694,11 @@ impl Render for Dash {
         } else {
             window.viewport_size().height
         };
-        let narrow = vw < px(1110.);
-        let compact = self.compact_nav || narrow;
-        let nav_w = if compact { 68. } else { 166. };
+        // v1.3.1b: 사이드바 폭 연속 대응 — 이진 급락 대신 비율 clamp(12.5%, 하한 150 / 상한 232).
+        // vw 파생 절대폭은 금지(v1.2.x 흰 띠 교훈: 렌더 배율 흔들림) — %는 부모 실측
+        // 충전이고 min/max는 레이아웃 엔진이 클램프하므로 렌더 배율과 무관하다.
+        let rail = self.nav_collapsed;
+        let compact = rail;
         let rows = &self.rows;
         let modal = self.modal.clone();
         let vision = cfg_get_path(&self.cfg, "engine.vision");
@@ -3749,7 +3753,7 @@ impl Render for Dash {
                     .bg(col(pal().purple, 0.18))
                     .text_color(col(pal().purple, 1.0))
                     .rounded(px(6.0))
-                    .child("v1.3.1a"),
+                    .child("v1.3.1b"),
             )
             .child(status_dot(up))
             .child(
@@ -3919,27 +3923,26 @@ impl Render for Dash {
             .flex_col()
             .gap_2()
             .overflow_y_scroll();
-        if !narrow {
-            nav_scroll = nav_scroll.child(btn(
-                "nav-toggle",
-                if compact {
-                    "☰"
-                } else {
-                    "☰   메뉴 접기"
-                }
-                .into(),
-                pal().text_sub,
-                nav_w - 18.,
-                true,
-                cx.listener(|this, _, _, _| this.compact_nav = !this.compact_nav),
-            ));
-        }
-        for (i, (label, short)) in [
-            ("서버 현황", "서버"),
-            ("프리셋", "목록"),
-            ("사양 추천", "추천"),
-            ("벤치마크", "측정"),
-            ("경로 및 패키지", "경로"),
+        nav_scroll = nav_scroll.child(btn(
+            "nav-toggle",
+            if rail { "☰" } else { "☰   접기" }.into(),
+            pal().text_sub,
+            -1.,
+            true,
+            cx.listener(|this, _, _, _| {
+                this.nav_collapsed = !this.nav_collapsed;
+                save_setting(
+                    "nav_collapsed",
+                    if this.nav_collapsed { "1" } else { "0" },
+                );
+            }),
+        ));
+        for (i, (glyph, label, short)) in [
+            ("◎", "서버 현황", "서버"),
+            ("◈", "프리셋", "목록"),
+            ("✦", "스펙 추천", "추천"),
+            ("↹", "벤치마크", "측정"),
+            ("⌸", "경로 및 패키지", "경로"),
         ]
         .into_iter()
         .enumerate()
@@ -3972,20 +3975,26 @@ impl Render for Dash {
                     .child(if compact {
                         short.to_string()
                     } else {
-                        format!("{}   {label}", if chosen { "●" } else { "○" })
+                        format!("{glyph}   {label}")
                     }),
             );
         }
-        let side = |label: &str, short: &str| {
+        let side = |glyph: &str, label: &str, short: &str| {
             if compact {
                 short.to_string()
             } else {
-                label.to_string()
+                format!("{glyph}   {label}")
             }
         };
         let nav = div()
             .id("navigation")
-            .w(px(nav_w))
+            // v1.3.1b: 창폭 12.5% 비율(150~232 clamp) / 접힘 시 아이콘 레일 56px
+            .when(!rail, |d| {
+                d.w(DefiniteLength::Fraction(0.125))
+                    .min_w(px(150.))
+                    .max_w(px(232.))
+            })
+            .when(rail, |d| d.w(px(56.)))
             .h(vh)
             .flex_shrink_0()
             .flex()
@@ -3998,33 +4007,33 @@ impl Render for Dash {
             .child(nav_scroll)
             .child(btn(
                 "b-restore",
-                side("백업 복원", "복원"),
+                side("↺", "백업 복원", "복원"),
                 pal().amber,
-                nav_w - 18.,
+                -1.,
                 !busy,
                 cx.listener(|this, _, _, _| this.open_restore()),
             ))
             .child(btn(
                 "b-openbase",
-                side("설치 폴더", "폴더"),
+                side("⌔", "설치 폴더", "폴더"),
                 pal().text_sub,
-                nav_w - 18.,
+                -1.,
                 true,
                 cx.listener(|this, _, _, _| this.open_base()),
             ))
             .child(btn(
                 "b-openlogs",
-                side("서버 로그 폴더", "로그"),
+                side("▤", "서버 로그 폴더", "로그"),
                 pal().text_sub,
-                nav_w - 18.,
+                -1.,
                 true,
                 cx.listener(|this, _, _, _| this.open_logs()),
             ))
             .child(btn(
                 "b-hermes",
-                side("Hermes 실행", "AI"),
+                side("◉", "Hermes 실행", "AI"),
                 pal().purple,
-                nav_w - 18.,
+                -1.,
                 true,
                 cx.listener(|this, _, _, _| this.launch_hermes()),
             ))
@@ -6556,7 +6565,7 @@ fn main() {
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Basalt 서버 관리자 v1.3.1a")),
+                    title: Some(SharedString::from("Basalt 서버 관리자 v1.3.1b")),
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(980.0), px(680.0))),
