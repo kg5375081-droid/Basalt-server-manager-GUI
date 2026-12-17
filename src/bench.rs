@@ -1,9 +1,6 @@
-//! v1.2 3단계: 로컬 측정(basalt-probe / basalt-bench) · 결과 비교 · 최적화 제안 · 마지막 정상 복귀.
+//! v1.2 3단계: 로컬 측정(basalt-bench) · 결과 비교 · 마지막 정상 복귀.
 //!
 //! 지원 근거 (설치본 문서만 참조 — 읽기 전용):
-//!   docs/probe.md            — probe 동작과 옵션 (--model/--engine/--fixtures/--logs/--gpu/
-//!                              --gpu-mode/--gpu-share · `--` 이후 엔진 플래그).
-//!                              probe는 다음 릴리스에서 제거 예정 (docs/changelog/0.7.3.md).
 //!   docs/community.md        — bench row의 측정 필드 (decode_tps · decode_conv/struct/prose/total_tps ·
 //!                              tok_per_s · prefill_tok_s)와 비교 조건 (동일 모델·양자화·엔진 버전 필요).
 //!   docs/building.md         — 벤치 픽스처 기본값 data/bench, --fixtures DIR.
@@ -15,9 +12,6 @@
 //!   - 문서에 정의된 측정만 해석한다. 해석 실패는 원시 로그만 남기고 수치를 만들지 않는다.
 //!   - 취소·타임아웃은 이 GUI가 방금 만든 프로세스만 겨냥한다(자기 자식 트리만 종료).
 //!   - 서버 실행 중이면 측정을 막고, 대신 자동으로 서버를 종료하지는 않는다(사용자 직접 중지 안내).
-//!   - 자동 최적화는 probe가 제안한 엔진 플래그만 후보로 삼고, 변경 전후 확인 후 '설정 저장'
-//!     전까지 편집 초안에만 반영한다. probe가 "비교만 하고 절대 쓰지 않는다"고 명시한
-//!     expert-profile-save는 자동 적용 대상에서 제외한다 (docs/probe.md).
 //!
 //! 반복 실행(-r) 경로 주의 (C5 사후 검증, 2026-12-13):
 //!   이 GUI는 basalt-bench에 -r을 넘기지 않는다 — build_args는 --model/--engine/--fixtures/
@@ -51,7 +45,6 @@ use crate::basalt::Paths;
 use crate::win::now_unix;
 
 pub const TOOL_BENCH: &str = "bench";
-pub const TOOL_PROBE: &str = "probe";
 
 /// CREATE_NO_WINDOW — 콘솔 창 없이 실행 (기존 basalt.rs와 같은 플래그).
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -67,7 +60,7 @@ enum Arg {
     Path,  // 파일 경로 (제어문자만 거부)
 }
 
-/// `--` 이후 엔진에 넘길 수 있는 플래그 (docs/configuration/index.md · docs/probe.md 근거).
+/// `--` 이후 엔진에 넘길 수 있는 플래그 (docs/configuration/index.md 근거).
 /// api-key는 측정 경로로 비밀을 지나가게 하지 않으러 일부러 없다.
 const ENGINE_FLAGS: &[(&str, Arg)] = &[
     ("kv", Arg::Kv),
@@ -83,16 +76,6 @@ const ENGINE_FLAGS: &[(&str, Arg)] = &[
     ("no-temp-file", Arg::None),
     ("mmap", Arg::None),
     ("expert-profile-save", Arg::Path),
-];
-
-/// probe가 제안하는 엔진 설정 (docs/probe.md: --pool-workers · --adapt-every/--adapt-swaps/
-/// --adapt-decay · --prefill-cpu-share). expert-profile-save는 "비교만, 절대 쓰기 없음"이라 제외.
-const SUGG_KEYS: &[(&str, Arg)] = &[
-    ("pool-workers", Arg::Int),
-    ("adapt-every", Arg::Int),
-    ("adapt-swaps", Arg::Int),
-    ("adapt-decay", Arg::Ratio),
-    ("prefill-cpu-share", Arg::Ratio),
 ];
 
 fn clip(s: &str, max_chars: usize) -> String {
@@ -135,7 +118,7 @@ pub fn validate_engine_flags(input: &str) -> Result<Vec<String>, String> {
                 .join(", ");
             return Err(format!(
                 "지원하지 않는 엔진 플래그: --{name}\n\
-                 문서(docs/configuration · docs/probe)에 있는 것만 쓸 수 있어요: {list}"
+                 문서(docs/configuration)에 있는 것만 쓸 수 있어요: {list}"
             ));
         };
         let take_value = |want: &str| -> Result<String, String> {
@@ -255,7 +238,7 @@ pub fn validate_job(
     flags: &str,
     timeout: &str,
 ) -> Result<Job, String> {
-    if !matches!(tool, TOOL_PROBE | TOOL_BENCH) {
+    if !matches!(tool, TOOL_BENCH) {
         return Err("지원하지 않는 측정 도구입니다.".into());
     }
     if model_rel.trim().is_empty() {
@@ -266,18 +249,9 @@ pub fn validate_job(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| paths.base.join("bin"));
-    let exe_name = if tool == TOOL_PROBE {
-        "basalt-probe.exe"
-    } else {
-        "basalt-bench.exe"
-    };
-    let exe = bin.join(exe_name);
+    let exe = bin.join("basalt-bench.exe");
     if !exe.is_file() {
-        return Err(if tool == TOOL_PROBE {
-            "basalt-probe를 찾지 못했습니다. 설치 경로를 확인하거나 bench를 선택하세요.".into()
-        } else {
-            format!("{} 를 찾을 수 없어요 (엔진 설치 확인)", exe.display())
-        });
+        return Err(format!("{} 를 찾을 수 없어요 (엔진 설치 확인)", exe.display()));
     }
     let engine = bin.join("basalt.exe");
     if !engine.is_file() {
@@ -316,7 +290,7 @@ pub fn validate_job(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "모델".into());
     let mut args_display: Vec<String> =
-        vec![exe_name.to_string(), "--model".into(), model_name.clone()];
+        vec!["basalt-bench.exe".into(), "--model".into(), model_name.clone()];
     if let Some(g) = &gpu {
         args_display.extend(["--gpu".into(), g.clone()]);
     }
@@ -343,7 +317,7 @@ pub fn validate_job(
     })
 }
 
-/// 셸 없이 쓰는 인수 배열을 만든다 (docs/probe.md의 옵션 형태 그대로).
+/// 셸 없이 쓰는 인수 배열을 만든다.
 pub fn build_args(job: &Job) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     a.push("--model".into());
@@ -399,44 +373,13 @@ pub struct Parsed {
     pub quant: Option<String>,
     pub kv: Option<String>,
     pub metrics: Vec<(String, f64)>,
-    pub suggestions: Vec<Suggestion>,
 }
 
 impl Parsed {
     /// 해석된 게 하나도 없으면 원시 로그만 남긴다 (수치를 만들지 않는다).
     pub fn raw_only(&self) -> bool {
-        self.metrics.is_empty() && self.suggestions.is_empty()
+        self.metrics.is_empty()
     }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Suggestion {
-    pub key: String,
-    pub value: String,
-    /// 근거가 된 원시 줄 (클립). 사용자가 제안의 출처를 볼 수 있게 남긴다.
-    pub from: String,
-}
-
-/// 한 줄에서 `--플래그 값` 형태를 경계 검사와 함께 찾는다.
-fn find_flag_value(line: &str, flag: &str) -> Option<String> {
-    for (i, _) in line.match_indices(flag) {
-        if line[..i]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_alphanumeric() || c == '-' || c == '_')
-        {
-            continue;
-        }
-        let rest = &line[i + flag.len()..];
-        if !rest.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let value = rest.split_whitespace().next()?;
-        if !value.starts_with('-') && !value.chars().any(char::is_control) {
-            return Some(value.to_string());
-        }
-    }
-    None
 }
 
 /// `bin/basalt --version` 계열 출력(basalt 0.7.3 …)에서 버전만.
@@ -458,8 +401,7 @@ fn version_from_line(line: &str) -> Option<String> {
     }
 }
 
-/// bench의 JSON row (docs/community.md 필드)와 probe의 PROBE 섹션 줄
-/// (docs/probe.md rates 프로토콜)만 해석한다. 나머지는 원시로 둔다.
+/// bench의 JSON row (docs/community.md 필드)만 해석한다.
 pub fn parse_lines(lines: &[String]) -> Parsed {
     let mut p = Parsed::default();
     let mut metric_map: BTreeMap<String, usize> = BTreeMap::new();
@@ -580,53 +522,6 @@ pub fn parse_lines(lines: &[String]) -> Parsed {
                     }
                     continue;
                 }
-            }
-        }
-        // 2) PROBE 섹션 줄: PROBE <section> key=value … (gpu/host/pack/link/…/end)
-        if let Some(rest) = line.strip_prefix("PROBE ") {
-            let mut toks = rest.split_whitespace();
-            let Some(sec) = toks.next() else { continue };
-            if matches!(sec, "begin" | "set" | "rates") {
-                continue;
-            }
-            for kv in toks {
-                if let Some((k, v)) = kv.split_once('=') {
-                    if let Ok(f) = v.parse::<f64>() {
-                        push_metric(&mut p, &mut metric_map, format!("{sec}.{k}"), f);
-                    }
-                }
-            }
-            continue;
-        }
-        // 3) probe 제안값 (--pool-workers N 등 — 문서에 정의된 제안 플래그)
-        let lower = line.to_ascii_lowercase();
-        if !["suggest", "recommend", "제안", "추천"]
-            .iter()
-            .any(|word| lower.contains(word))
-        {
-            continue;
-        }
-        for (key, kind) in SUGG_KEYS {
-            if p.suggestions.iter().any(|s| s.key == *key) {
-                continue;
-            }
-            let Some(val) = find_flag_value(line, &format!("--{key}")) else {
-                continue;
-            };
-            let ok = match kind {
-                Arg::Int => val.parse::<u64>().is_ok(),
-                Arg::Ratio => val
-                    .parse::<f64>()
-                    .map(|f| (0.0..=1.0).contains(&f))
-                    .unwrap_or(false),
-                _ => false,
-            };
-            if ok {
-                p.suggestions.push(Suggestion {
-                    key: (*key).into(),
-                    value: val,
-                    from: clip(line, 160),
-                });
             }
         }
         // 4) 엔진 버전 줄 (--version 출력 형태)
@@ -951,7 +846,6 @@ pub struct Entry {
     pub gpu: String,
     pub args: Vec<String>,
     pub metrics: Vec<(String, f64)>,
-    pub suggestions: Vec<Suggestion>,
     pub raw_tail: Vec<String>,
 }
 
@@ -970,7 +864,6 @@ impl Entry {
             gpu: r.gpu.clone(),
             args: r.args.clone(),
             metrics: r.parsed.metrics.clone(),
-            suggestions: r.parsed.suggestions.clone(),
             raw_tail: r
                 .raw_tail
                 .iter()
@@ -1024,7 +917,6 @@ fn entry_to_json(e: &Entry) -> Value {
         "secs": e.secs, "model": e.model, "quant": e.quant, "engine_version": e.engine_version,
         "gpu": e.gpu, "args": e.args,
         "metrics": e.metrics.iter().map(|(k, v)| json!([k, v])).collect::<Vec<Value>>(),
-        "suggestions": e.suggestions.iter().map(|s| json!({"key": s.key, "value": s.value, "from": s.from})).collect::<Vec<Value>>(),
         "raw_tail": e.raw_tail,
     })
 }
@@ -1057,25 +949,6 @@ fn entry_from_json(v: &Value) -> Option<Entry> {
                 Some((a.first()?.as_str()?.to_string(), a.get(1)?.as_f64()?))
             })
             .collect(),
-        suggestions: v
-            .get("suggestions")
-            .and_then(|x| x.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|s| {
-                        Some(Suggestion {
-                            key: s.get("key")?.as_str()?.to_string(),
-                            value: s.get("value")?.as_str()?.to_string(),
-                            from: s
-                                .get("from")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
         raw_tail: v
             .get("raw_tail")
             .and_then(|x| x.as_array())
@@ -1183,61 +1056,6 @@ pub fn diffs(a: &Entry, b: &Entry) -> Vec<(String, f64, f64, Option<f64>)> {
         }
     }
     out
-}
-
-// ---------------- 최적화 제안 적용 (확인 후에만) ----------------
-
-/// 제안의 변경 전후를 만든다 (확인 모달 표시용). 아직 아무것도 고치지 않는다.
-fn checked_suggestions(cfg: &Value, sugg: &[Suggestion]) -> Vec<(String, Value)> {
-    let mut result: Vec<(String, Value)> = Vec::new();
-    for s in sugg {
-        let Some(&(_, kind)) = SUGG_KEYS.iter().find(|(k, _)| *k == s.key) else {
-            continue;
-        };
-        let value = match kind {
-            Arg::Int => s.value.parse::<u64>().ok().map(|v| json!(v)),
-            Arg::Ratio => s
-                .value
-                .parse::<f64>()
-                .ok()
-                .filter(|v| (0.0..=1.0).contains(v))
-                .map(|v| json!(v)),
-            _ => None,
-        };
-        if let Some(v) = value {
-            if !result.iter().any(|(k, _)| k == &s.key) {
-                result.push((s.key.clone(), v));
-            }
-        }
-    }
-    result
-        .into_iter()
-        .filter(|(key, v)| cfg["engine"].get(key) != Some(v))
-        .collect()
-}
-
-pub fn plan_suggestions(cfg: &Value, sugg: &[Suggestion]) -> Vec<(String, String, String)> {
-    checked_suggestions(cfg, sugg)
-        .into_iter()
-        .map(|(key, value)| {
-            let old = cfg["engine"]
-                .get(&key)
-                .map(crate::presets::show_val)
-                .unwrap_or_else(|| "기본값".into());
-            (key, old, value.to_string())
-        })
-        .collect()
-}
-
-pub fn apply_suggestions(cfg: &mut Value, sugg: &[Suggestion]) -> usize {
-    if !cfg.is_object() || cfg.get("engine").is_some_and(|v| !v.is_object()) {
-        return 0;
-    }
-    let updates = checked_suggestions(cfg, sugg);
-    for (key, value) in &updates {
-        cfg["engine"][key] = value.clone();
-    }
-    updates.len()
 }
 
 // ---------------- 마지막 정상 설정 ----------------

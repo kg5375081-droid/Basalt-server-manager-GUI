@@ -346,7 +346,30 @@ pub fn temperature(text: &str) -> Result<Option<f64>, String> {
         .ok_or_else(|| "온도는 0 이상의 숫자로 입력하세요.".into())
 }
 
+// Capability objects describe defaults; only the selected string belongs in a config.
+pub fn normalize_kv(obj: &mut Value, previous: Option<&Value>) {
+    let Some(kv) = obj.get("kv") else { return };
+    let selected = |v: &Value| v.get("default").unwrap_or(v).as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned);
+    if let Some(s) = selected(kv).or_else(|| previous.and_then(|p| p.get("kv")).and_then(selected)) {
+        obj["kv"] = json!(s);
+    } else if kv.is_string() || kv.is_object() {
+        obj.as_object_mut().unwrap().remove("kv");
+    }
+}
+
+pub fn normalize_config(cfg: &mut Value, previous: &Value) {
+    if let Some(engine) = cfg.get_mut("engine") {
+        normalize_kv(engine, previous.get("engine"));
+    }
+    if let Some(models) = cfg.get_mut("models").and_then(Value::as_array_mut) {
+        for m in models {
+            let old = previous["models"].as_array().and_then(|rows| rows.iter().find(|row| row["model"] == m["model"]));
+            normalize_kv(m, old);
+        }
+    }
+}
 pub fn edited_config(cfg: &Value, rows: &[ModelRow], form: &Form) -> Result<Value, String> {
+    let previous = cfg;
     let mut cfg = cfg.clone();
     let mut aliases = std::collections::HashSet::new();
     let mut models = vec![];
@@ -418,11 +441,15 @@ pub fn edited_config(cfg: &Value, rows: &[ModelRow], form: &Form) -> Result<Valu
             cfg["engine"][key] = json!(n);
         }
     }
+    normalize_config(&mut cfg, previous);
     Ok(cfg)
 }
 
 // 읽기 오류나 외부 변경이 있으면 원본을 건드리지 않는다.
 pub fn save_config(paths: &Paths, original: &Value, updated: &Value) -> Result<bool, String> {
+    let mut clean = updated.clone();
+    normalize_config(&mut clean, original);
+    let updated = &clean;
     let (disk, err) = load_config(paths);
     if let Some(e) = err {
         return Err(e);
@@ -650,165 +677,6 @@ pub fn open_in_explorer(dir: &Path) {
     c.arg(dir.as_os_str());
     c.creation_flags(CREATE_NO_WINDOW);
     let _ = c.spawn();
-}
-
-// ---------------- 의존성 ----------------
-pub fn req_file_of(form_req: &str, paths: &Paths) -> PathBuf {
-    let v = form_req.trim();
-    if v.is_empty() {
-        return paths.base.join("requirements.txt");
-    }
-    let p = Path::new(v);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        paths.base.join(p)
-    }
-}
-
-pub struct DepScan {
-    pub summary: String,
-    pub lines: Vec<String>,
-}
-
-// pip과 같은 버전 비교 규칙을 적용한다. 검사만 하며 설치하거나 네트워크에 접근하지 않는다.
-const CHECK_REQUIREMENTS: &str = r#"
-import importlib.metadata as packages
-import json, pathlib, sys
-try:
-    from packaging.requirements import Requirement
-except ImportError:
-    from pip._vendor.packaging.requirements import Requirement
-
-lines = []
-ok = 0
-for line in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8-sig").splitlines():
-    text = line.partition('#')[0].strip()
-    if not text:
-        continue
-    try:
-        req = Requirement(text)
-        if req.marker and not req.marker.evaluate():
-            continue
-        if req.url:
-            raise ValueError()
-        version = packages.version(req.name)
-        if req.specifier and version not in req.specifier:
-            lines.append(f"⚠ {req.name} {version} (required {req.specifier})")
-        else:
-            ok += 1
-            lines.append(f"✔ {req.name} {version}")
-    except packages.PackageNotFoundError:
-        lines.append(f"✘ {req.name} missing")
-    except ValueError:
-        lines.append(f"⚠ {text} (unsupported)")
-print(json.dumps([ok,lines]))
-"#;
-
-/// 패키지 검사에 쓸 Python 후보 순서: venv python.exe → PATH 각 폴더의 python.exe.
-/// 실재 여부는 확인하지 않고 나열만 한다(순수 함수). 빈 PATH 항목은
-/// 현재 작업 폴더 기준 상대경로 python.exe가 되어 잘못 잡힐 수 있어 넘긴다.
-pub fn python_candidates(venv_py: &Path, path_var: &str) -> Vec<PathBuf> {
-    let mut out = vec![venv_py.to_path_buf()];
-    for dir in env::split_paths(path_var) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        out.push(dir.join("python.exe"));
-    }
-    out
-}
-
-/// 패키지 검사용 Python 해석: venv 우선, PATH 차선 (v1.2.1b 폴백).
-/// 둘 다 없으면 시도한 경로를 적은 메시지를 되돌린다.
-pub fn scan_python_or_message(venv_py: &Path, path_var: &str) -> Result<PathBuf, String> {
-    let cands = python_candidates(venv_py, path_var);
-    if let Some(hit) = cands.iter().find(|p| p.is_file()) {
-        return Ok(hit.clone());
-    }
-    Err(format!(
-        "실행할 Python을 찾지 못했습니다 — 시도한 경로: {} · PATH의 {}개 폴더에서 python.exe 확인",
-        venv_py.display(),
-        cands.len() - 1
-    ))
-}
-
-pub fn scan_deps(reqf: &Path, venv_py: &Path) -> DepScan {
-    let failure = |summary: String| DepScan {
-        summary,
-        lines: vec![],
-    };
-    if !reqf.is_file() {
-        return failure("패키지 목록 파일을 찾지 못했습니다.".into());
-    }
-    let path_var = env::var("PATH").unwrap_or_default();
-    let py = match scan_python_or_message(venv_py, &path_var) {
-        Ok(py) => py,
-        Err(msg) => return failure(msg),
-    };
-    let used_path_fallback = py != venv_py;
-    let Ok(out) = Command::new(&py)
-        .args(["-B", "-c", CHECK_REQUIREMENTS])
-        .arg(reqf)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
-        return failure(format!("Python을 실행할 수 없습니다: {}", py.display()));
-    };
-    let Ok((ok, mut lines)) = serde_json::from_slice::<(usize, Vec<String>)>(&out.stdout) else {
-        return failure("패키지 검사 실패 · 파일 형식과 실행한 Python의 pip를 확인하세요.".into());
-    };
-    for line in &mut lines {
-        *line = line
-            .replace(" missing", " 미설치")
-            .replace("required ", "필요 ")
-            .replace("unsupported", "확인 불가");
-    }
-    let mut summary = if lines.is_empty() {
-        "검사할 패키지가 없습니다.".to_string()
-    } else {
-        format!("정상 {ok} / {}개", lines.len())
-    };
-    // 폴백으로 venv 밖의 Python을 썼다면 어느 것으로 실행했는지 메시지에 명시한다.
-    if used_path_fallback {
-        summary.push_str(&format!(" · venv 대신 PATH의 Python ({}) 사용", py.display()));
-    }
-    DepScan { summary, lines }
-}
-
-pub fn install_deps(reqf: &Path, paths: &Paths) -> Vec<String> {
-    let mut msgs = vec![];
-    if !reqf.is_file() {
-        msgs.push(format!("[GUI] 요구 목록 없음: {}", reqf.display()));
-        return msgs;
-    }
-    msgs.push(format!(
-        "[GUI] 의존성 설치 시작 — pip install -r {} …",
-        reqf.display()
-    ));
-    let args: Vec<&OsStr> = vec![
-        OsStr::new("-m"),
-        OsStr::new("pip"),
-        OsStr::new("install"),
-        OsStr::new("-r"),
-        reqf.as_os_str(),
-    ];
-    match run_hidden(&paths.venv_py.to_string_lossy(), args) {
-        Ok(o) => {
-            let mut joined = String::from_utf8_lossy(&o.stdout).into_owned();
-            joined.push('\n');
-            joined.push_str(&String::from_utf8_lossy(&o.stderr));
-            let tail: Vec<&str> = joined.trim().lines().rev().take(3).collect();
-            let tail: Vec<&str> = tail.into_iter().rev().collect();
-            if !tail.is_empty() {
-                msgs.push("[GUI] pip: ".to_string() + &tail.join(" | "));
-            }
-            let code = o.status.code().unwrap_or(-1);
-            msgs.push(format!("[GUI] 의존성 설치 종료 (exit {code})"));
-        }
-        Err(e) => msgs.push(format!("[GUI] 설치 실패: {e}")),
-    }
-    msgs
 }
 
 // ---------------- v1.1: Hermes 실행 ----------------

@@ -117,8 +117,6 @@ fn local_install_read_only() {
     assert!(note.is_none());
     let rows = build_rows(&paths, &cfg);
     assert_eq!(edited_config(&cfg, &rows, &form(&cfg)).unwrap(), cfg);
-    let report = scan_deps(&req_file_of("", &paths), &paths.venv_py);
-    assert!(!report.lines.is_empty(), "{}", report.summary);
 }
 
 // ---------------- v1.2.0 1단계: 프리셋 회귀 테스트 ----------------
@@ -777,7 +775,6 @@ fn mk_entry(tool: &str, status: &str, model: &str, metrics: &[(&str, f64)]) -> b
         gpu: "hw1:test".into(),
         args: vec!["--max-context".into(), "8192".into()],
         metrics: metrics.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
-        suggestions: Vec::new(),
         raw_tail: Vec::new(),
     }
 }
@@ -842,11 +839,10 @@ fn bench_validate_job_rejects_and_builds() {
         "{:?}",
         job.args_display
     );
-    // probe는 이 가짜 설치에 없음 → 안내와 함께 거부
     assert!(bench::validate_job(
         &paths,
         &personal,
-        bench::TOOL_PROBE,
+        "probe",
         "models/pack.basalt",
         "",
         "",
@@ -933,11 +929,9 @@ fn bench_guard_server_busy() {
 }
 
 #[test]
-fn bench_parse_snapshot_rows_and_probe() {
+fn bench_parse_snapshot_rows() {
     let lines = vec![
         "{\"model\":\"pack.basalt\",\"quant\":\"Q4_K\",\"engine_version\":\"0.7.2\",\"decode_tps\":41.25,\"prefill_tok_s\":910.0}".to_string(),
-        "PROBE end decode=38.4 host_temp=61".to_string(),
-        "suggested run: ... --pool-workers 6 --adapt-every 256 --adapt-decay 0.7".to_string(),
         "아무 수치도 없는 사람 줄".to_string(),
     ];
     let p = bench::parse_lines(&lines);
@@ -947,11 +941,6 @@ fn bench_parse_snapshot_rows_and_probe() {
         .metrics
         .iter()
         .any(|(k, v)| k == "decode_tps" && (*v - 41.25).abs() < 1e-9));
-    assert!(p.metrics.iter().any(|(k, _)| k == "end.decode"));
-    let keys: Vec<&str> = p.suggestions.iter().map(|s| s.key.as_str()).collect();
-    assert!(keys.contains(&"pool-workers"));
-    assert!(keys.contains(&"adapt-every"));
-    assert!(keys.contains(&"adapt-decay"));
     assert!(!p.raw_only());
     // 해석된 게 없으면 원시 로그만 남긴다 (수치를 만들지 않는다)
     assert!(bench::parse_lines(&["이름만 있는 로그".to_string()]).raw_only());
@@ -1013,46 +1002,13 @@ fn bench_compare_rules() {
     );
     assert!(!bench::incomparable_reasons(&base, &failed).is_empty());
     // 도구 다름(bench vs probe)도 거부
-    let probe = mk_entry(bench::TOOL_PROBE, "ok", "p.basalt", &[("decode_tps", 44.0)]);
+    let probe = mk_entry("probe", "ok", "p.basalt", &[("decode_tps", 44.0)]);
     assert!(!bench::incomparable_reasons(&base, &probe).is_empty());
 }
 
 #[test]
-fn bench_suggestions_apply_whitelist_only() {
-    let sugg = vec![
-        bench::Suggestion {
-            key: "pool-workers".into(),
-            value: "6".into(),
-            from: "x".into(),
-        },
-        bench::Suggestion {
-            key: "adapt-decay".into(),
-            value: "0.7".into(),
-            from: "y".into(),
-        },
-        bench::Suggestion {
-            key: "api-key".into(),
-            value: "secret".into(),
-            from: "z".into(),
-        },
-    ];
-    let mut cfg = json!({"engine": {"pool-workers": 4}});
-    // 계획(확인 모달 표시용)에도 허용 목록만 오른다
-    let plan = bench::plan_suggestions(&cfg, &sugg);
-    assert_eq!(plan.len(), 2);
-    assert_eq!(plan[0], ("pool-workers".into(), "4".into(), "6".into()));
-    // 반영은 편집 초안에만 · 숫자 형태로 · 화이트리스트 밖은 절대 쓰지 않는다
-    assert_eq!(bench::apply_suggestions(&mut cfg, &sugg), 2);
-    assert_eq!(cfg["engine"]["pool-workers"], json!(6));
-    assert_eq!(cfg["engine"]["adapt-decay"], json!(0.7));
-    assert!(cfg["engine"].get("api-key").is_none());
-    // 숫자 아닌 제안값은 조용히 넘긴다
-    let junk = vec![bench::Suggestion {
-        key: "adapt-every".into(),
-        value: "abc".into(),
-        from: "w".into(),
-    }];
-    assert_eq!(bench::apply_suggestions(&mut cfg, &junk), 0);
+fn bench_ignores_legacy_metrics() {
+    assert!(bench::parse_lines(&["PROBE end decode=38.4".into()]).raw_only());
 }
 
 #[test]
@@ -1126,17 +1082,7 @@ fn bench_unicode_and_command_echo() {
         "사용한 명령 --pool-workers 99".into(),
         "한글 출력 🎯 추천 --pool-workers 8".into(),
     ]);
-    assert_eq!(p.suggestions.len(), 1);
-    assert_eq!(p.suggestions[0].value, "8");
-    let bad = bench::Suggestion {
-        key: "adapt-decay".into(),
-        value: "1.5".into(),
-        from: String::new(),
-    };
-    let mut cfg = json!({});
-    assert!(bench::plan_suggestions(&cfg, &[bad.clone()]).is_empty());
-    assert_eq!(bench::apply_suggestions(&mut cfg, &[bad]), 0);
-    assert_eq!(cfg, json!({}));
+    assert!(p.raw_only());
 }
 
 #[test]
@@ -1389,42 +1335,18 @@ fn serve_launch_pythonw_branch_unchanged() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-// (c) 해석 순서 고정: venv 우선 → PATH 차선. 후보 나열 순서도 확인.
 #[test]
-fn python_resolution_prefers_venv_then_path() {
-    let dir = std::env::temp_dir().join(format!("basalt-gui-pyres-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    let venv_py = dir.join("venv").join("Scripts").join("python.exe");
-    let a = dir.join("pathA");
-    let b = dir.join("pathB");
-    fs::create_dir_all(&a).unwrap();
-    fs::create_dir_all(&b).unwrap();
-    let fake_path = format!("{};{}", a.display(), b.display());
-    // 둘 다 없음 → 실패 메시지
-    assert!(scan_python_or_message(&venv_py, &fake_path).is_err());
-    // PATH만 실재 → PATH 차선으로 해석
-    let a_py = a.join("python.exe");
-    fs::write(&a_py, b"fake").unwrap();
-    assert_eq!(scan_python_or_message(&venv_py, &fake_path).unwrap(), a_py);
-    // venv도 생겨야 → venv 우선
-    fs::create_dir_all(venv_py.parent().unwrap()).unwrap();
-    fs::write(&venv_py, b"fake").unwrap();
-    assert_eq!(scan_python_or_message(&venv_py, &fake_path).unwrap(), venv_py);
-    // 후보 나열 순서: venv → PATH 폴더 순서 그대로. 빈 항목은 버린다.
-    let cands = python_candidates(&venv_py, &format!("{};;{};", a.display(), b.display()));
-    assert_eq!(cands, vec![venv_py.clone(), a_py.clone(), b.join("python.exe")]);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-// 실패 메시지는 시도한 경로를 적는다 (사용자가 뭘 확인해야 하는지 알 수 있게).
-#[test]
-fn scan_python_failure_lists_tried_paths() {
-    let dir = std::env::temp_dir().join(format!("basalt-gui-pymsg-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("pathA")).unwrap();
-    let missing = dir.join("venv").join("Scripts").join("python.exe");
-    let err = scan_python_or_message(&missing, &dir.join("pathA").display().to_string()).unwrap_err();
-    assert!(err.contains(&missing.display().to_string()), "{err}");
-    assert!(err.contains("PATH"), "{err}");
-    let _ = fs::remove_dir_all(&dir);
+fn kv_save_round_trip_preserves_existing_value() {
+    let dir = std::env::temp_dir().join(format!("basalt-kv-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let paths = Paths::new(&dir);
+    let original = json!({"models":[{"model":"a.basalt","kv":"int8"}]});
+    fs::write(&paths.config, original.to_string()).unwrap();
+    let draft = json!({"models":[{"model":"a.basalt","kv":""},{"model":"b.basalt","kv":""}]});
+    assert!(save_config(&paths, &original, &draft).unwrap());
+    let (disk, err) = load_config(&paths);
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(err, None);
+    assert_eq!(disk["models"][0]["kv"], "int8");
+    assert!(disk["models"][1].get("kv").is_none());
 }

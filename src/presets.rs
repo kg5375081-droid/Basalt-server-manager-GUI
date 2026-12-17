@@ -43,6 +43,29 @@ fn s(v: &Value, key: &str) -> String {
     v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
+#[test]
+fn kv_compatibility() {
+    for (kv, expected) in [(json!("int8"), "int8"), (json!({"default":"fp16","supported":["fp16"]}), "fp16"), (Value::Null, "")] {
+        let mut entry = json!({"model":"models/test.basalt"});
+        if !kv.is_null() { entry["kv"] = kv; }
+        let p = capture_personal("test", &json!({}), &entry, "").unwrap();
+        assert_eq!(p.kv, expected);
+    }
+}
+
+#[test]
+fn empty_kv_does_not_overwrite_existing_selection() {
+    let previous = json!({"models":[{"model":"a.basalt","kv":"int8"}]});
+    let mut draft = json!({"engine":{"kv":" "},"models":[{"model":"b.basalt","kv":""},{"model":"a.basalt","kv":""}]});
+    let saved = clean_preset(json!({"kv":"", "config":draft}));
+    assert!(saved.get("kv").is_none());
+    assert!(saved["config"]["models"][1].get("kv").is_none());
+    crate::basalt::normalize_config(&mut draft, &previous);
+    assert_eq!(draft["models"][1]["kv"], "int8");
+    assert!(draft["models"][0].get("kv").is_none());
+    assert!(draft["engine"].get("kv").is_none());
+}
+
 fn preset_from_meta(p: &Value, personal: bool) -> Result<Preset, String> {
     let config = p
         .get("config")
@@ -101,18 +124,9 @@ fn preset_from_meta(p: &Value, personal: bool) -> Result<Preset, String> {
         },
         img: p.get("img").and_then(Value::as_bool).unwrap_or(false),
         parallel: p.get("parallel").and_then(Value::as_u64).unwrap_or(1),
-        kv: {
-            let k = s(p, "kv");
-            if k.is_empty() {
-                entry
-                    .get("kv")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string()
-            } else {
-                k
-            }
-        },
+        kv: [&p["kv"], &entry["kv"]].into_iter()
+            .find_map(|v| v.get("default").unwrap_or(v).as_str().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_default().to_owned(),
         ctx: p
             .get("ctx")
             .and_then(Value::as_u64)
@@ -333,7 +347,9 @@ pub fn plan_apply(
     if let Some(model) = pen.as_object() {
         effective.extend(model.clone());
     }
-    for (k, want) in &effective {
+    let mut effective = Value::Object(effective);
+    crate::basalt::normalize_kv(&mut effective, None);
+    for (k, want) in effective.as_object().unwrap() {
         if matches!(k.as_str(), "model" | "alias" | "temperature") {
             continue;
         }
@@ -510,17 +526,23 @@ pub fn load_personal(dir: &Path) -> (PersonalStore, Vec<String>) {
     (PersonalStore { presets, favorites }, warns)
 }
 
+fn clean_preset(mut body: Value) -> Value {
+    crate::basalt::normalize_kv(&mut body, None);
+    crate::basalt::normalize_config(&mut body["config"], &Value::Null);
+    body
+}
+
 pub fn save_personal(dir: &Path, store: &PersonalStore) -> Result<(), String> {
     let arr: Vec<Value> = store
         .presets
         .iter()
         .map(|p| {
-            json!({
+            clean_preset(json!({
                 "code": p.code, "title": p.title, "model": p.model, "family": p.family,
                 "kind": p.kind, "note": p.note, "gpu": p.gpus, "ram": p.ram, "mode": p.mode,
                 "img": p.img, "parallel": p.parallel, "kv": p.kv, "ctx": p.ctx,
                 "config": p.config,
-            })
+            }))
         })
         .collect();
     let text = serde_json::to_string_pretty(&json!({
@@ -644,7 +666,7 @@ pub fn export_preset(dir: &Path, p: &Preset) -> Result<PathBuf, String> {
     });
     std::fs::write(
         &path,
-        serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?,
+        serde_json::to_string_pretty(&clean_preset(body)).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
     Ok(path)

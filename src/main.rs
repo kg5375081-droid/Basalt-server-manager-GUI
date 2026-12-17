@@ -5,6 +5,7 @@
 
 mod basalt;
 mod bench;
+mod diagnostics;
 mod cfgjson;
 mod hw;
 mod presets;
@@ -140,7 +141,9 @@ enum Ev {
     LogAppend(Vec<String>),
     Finished(u64, Result<(), String>),
     LaunchProof(u64, LaunchProof),
-    Deps(String, Vec<String>),
+    Version(PathBuf, bool),
+    Diagnosis(diagnostics::Report),
+    Checked(u64, StripTicket, Result<diagnostics::Report, String>),
     Hw(hw::Detect),
 }
 
@@ -332,7 +335,6 @@ enum Field {
     Port,
     Ctx,
     Vram,
-    Req,
     Hermes,
     Preset,
     ManualGpu,
@@ -660,8 +662,8 @@ enum Modal {
     PresetSave,
     RawLog { text: String },
     Restore { sel: usize },
-    // v1.2 3단계: 측정·최적화·복구 확인 모달
-    Optimize { sugg: Vec<bench::Suggestion> },
+    Checking(u64),
+    SaveWarning(StripTicket, diagnostics::Report),
     LastGoodRestore,
     // v1.3.0: GUI 백업을 보관함으로 이동하기 전 확인 (자동 삭제 없음)
     Archive { idx: usize },
@@ -673,7 +675,6 @@ pub struct Dash {
     port: String,
     ctx: String,
     vram: String,
-    req: String,
     hermes_path: String,
     adv_open: bool,
     pick_rx: Option<Receiver<String>>,
@@ -717,8 +718,10 @@ pub struct Dash {
     logs: VecDeque<String>,
     tail_skip: usize,
     busy: bool,
-    deps_msg: String,
-    deps_lines: Vec<String>,
+    diag_available: bool,
+    report: diagnostics::Report,
+    check_id: u64,
+    checked: Option<StripTicket>,
     modal: Option<Modal>,
     was_up: Option<bool>,
     rx: Receiver<Ev>,
@@ -739,9 +742,8 @@ pub struct Dash {
     m_gpu: String,          // 수동: 카드별 VRAM GiB "32, 16" (총합 금지 — 순서 = GPU 순서)
     m_ram: String,          // 수동: RAM GiB
     m_drv: String,          // 수동: 드라이버 분기 (예: 591.86)
-    // ---- v1.2 3단계: 로컬 측정 · 자동 최적화 · 복구 ----
+    // ---- v1.2 3단계: 로컬 측정 · 복구 ----
     bench_open: bool,
-    bench_tool: usize,      // 0 = basalt-bench / 1 = basalt-probe
     bench_model: usize,     // rows 인덱스
     bench_flags: String,    // 슬롯 12: '--' 이후 엔진 플래그 (문서 화이트리스트만)
     bench_gpu: String,      // 슬롯 13: 번호 나열 또는 'all'
@@ -849,11 +851,6 @@ impl Dash {
         let (cfg, note) = load_config(&paths);
         let srv = cfg.get("server").cloned().unwrap_or(serde_json::json!({}));
         let eng = cfg.get("engine").cloned().unwrap_or(serde_json::json!({}));
-        let req = settings
-            .get("requirements")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
         let mut logs = VecDeque::new();
         if let Some(n) = note {
             logs.push_back(format!("[GUI] {n}"));
@@ -876,6 +873,7 @@ impl Dash {
         let personal = store.presets;
         let favorites = store.favorites;
         let (tx, rx) = channel();
+        Self::detect_version(paths.clone(), tx.clone());
         let shared = Arc::new(Mutex::new(Shared {
             poll_epoch: 0,
             paths: paths.clone(),
@@ -924,7 +922,6 @@ impl Dash {
                 .get("vram-reserve-mib")
                 .map(|v| v.to_string().trim_matches('"').to_string())
                 .unwrap_or_else(|| "".into()),
-            req,
             hermes_path: settings
                 .get("hermes")
                 .and_then(Value::as_str)
@@ -972,8 +969,10 @@ impl Dash {
             logs,
             tail_skip: 0,
             busy: false,
-            deps_msg: "검사를 누르면 Python 패키지 버전을 확인합니다.".into(),
-            deps_lines: Vec::new(),
+            diag_available: false,
+            report: diagnostics::Report::note("Basalt 버전 확인 중…"),
+            check_id: 0,
+            checked: None,
             modal: None,
             was_up: None,
             rx,
@@ -994,7 +993,6 @@ impl Dash {
             m_ram: String::new(),
             m_drv: String::new(),
             bench_open: false,
-            bench_tool: 0,
             bench_model: 0,
             bench_flags: String::new(),
             bench_gpu: String::new(),
@@ -1093,7 +1091,6 @@ impl Dash {
             2 => &self.port,
             3 => &self.ctx,
             4 => &self.vram,
-            5 => &self.req,
             7 => &self.hermes_path,
             8 => &self.p_filter.q,
             9 => &self.m_gpu,
@@ -1113,7 +1110,6 @@ impl Dash {
             2 => &mut self.port,
             3 => &mut self.ctx,
             4 => &mut self.vram,
-            5 => &mut self.req,
             7 => &mut self.hermes_path,
             8 => &mut self.p_filter.q,
             9 => &mut self.m_gpu,
@@ -1221,8 +1217,9 @@ impl Dash {
             "[GUI] Basalt 경로 적용: {}  (다음 실행 시에도 유지됨)",
             self.base
         ));
-        self.deps_lines.clear();
-        self.deps_msg = "설치 경로 변경됨 · 다시 검사하세요.".into();
+        self.diag_available = false;
+        self.report = diagnostics::Report::note("Basalt 버전 확인 중…");
+        Self::detect_version(paths.clone(), self.tx.clone());
         self.pending_good = None;
         // v1.3.0 rc2 P0-2: 설치를 옮기면 이전 설치의 복구 지점을 끌고 다니지 않는다.
         // 대신 새 설치의 복구 지점을 디스크에서 다시 읽는다 — A→B→A로 되돌아오면
@@ -1269,7 +1266,9 @@ impl Dash {
         {
             return Err("먼저 Basalt 설치 경로를 확인하고 적용하세요.".into());
         }
-        let updated = edited_config(&self.cfg, &self.rows, &self.form())?;
+        let mut updated = edited_config(&self.cfg, &self.rows, &self.form())?;
+        normalize_config(&mut updated, &self.original);
+
         // v1.3.0 P0-a/rc2: 원본에 `//` 주석이 있고 실제로 바꿀 내용이 있으면 저장 전
         // 동의를 받는다. 동의는 이 파일·이 내용·이 동작 1회뿐 — 취소·실패·경로 변경에서
         // 티켓이 폐기되므로 두 번째 저장·다른 설치는 매번 다시 동의받는다(P0-1 회귀 방지).
@@ -1308,6 +1307,9 @@ impl Dash {
                 return Ok(false);
             }
             SaveGate::Proceed => {
+                if self.await_check(&paths, &updated, action) {
+                    return Ok(false);
+                }
                 // 1회용 티켓을 여기서 소비(취소 후 남은 낡은 티켓도 함께 폐기). 여기서
                 // 소비된 뒤 저장이 실패하면 다음 저장은 다시 동의받는다.
                 self.strip_grant = None;
@@ -1395,13 +1397,7 @@ impl Dash {
                 self.modal = Some(Modal::Note { text });
                 return;
             }
-            // 주석 동의 게이트에서 중단됐으면 시작하지 않는다 (모달이 SaveStrip으로 대기)
-            if matches!(
-                self.modal,
-                Some(Modal::Confirm {
-                    kind: ConfirmKind::SaveStrip
-                })
-            ) {
+            if self.modal.is_some() {
                 return;
             }
             // 방금 저장한 설정 — 이 시도 식별자·설치 경로·엔드포인트·기대 모델로
@@ -1503,40 +1499,59 @@ impl Dash {
         });
     }
 
-    fn scan_deps(&mut self) {
-        if self.scanning {
-            return;
-        }
-        self.scanning = true;
-        self.deps_msg = "검사 중…".into();
-        save_setting("requirements", self.req.trim());
-        let paths = self.paths();
-        let reqf = req_file_of(&self.req, &paths);
-        let venv = paths.venv_py.clone();
-        let tx = self.tx.clone();
+    fn detect_version(paths: Paths, tx: Sender<Ev>) {
         thread::spawn(move || {
-            let rep0 = scan_deps(&reqf, &venv);
-            let _ = tx.send(Ev::Deps(rep0.summary, rep0.lines));
+            let enabled = diagnostics::available(&paths);
+            let _ = tx.send(Ev::Version(paths.base, enabled));
         });
     }
 
-    fn install_deps(&mut self) {
-        if self.scanning {
-            return;
-        }
+    fn diagnose(&mut self, doctor: bool) {
+        if self.scanning || !self.diag_available { return; }
         self.scanning = true;
-        self.deps_msg = "설치 중…".into();
+        self.report = diagnostics::Report::note("검사 중…");
         let paths = self.paths();
-        let reqf = req_file_of(&self.req, &paths);
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let msgs = install_deps(&reqf, &paths);
-            let _ = tx.send(Ev::LogAppend(msgs));
-            let report = scan_deps(&reqf, &paths.venv_py);
-            let _ = tx.send(Ev::Deps(report.summary, report.lines));
+            let _ = tx.send(Ev::Diagnosis(diagnostics::inspect(&paths, doctor)));
         });
     }
 
+    fn await_check(&mut self, paths: &Paths, content: &Value, action: u8) -> bool {
+        let ticket = StripTicket { file: paths.config.clone(), content: content.clone(), action };
+        if self.checked.take().as_ref() == Some(&ticket) { return false; }
+        self.check_id += 1;
+        let id = self.check_id;
+        self.modal = Some(Modal::Checking(id));
+        let paths = paths.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = diagnostics::check_draft(&paths, &ticket.content);
+            let _ = tx.send(Ev::Checked(id, ticket, result));
+        });
+        true
+    }
+
+    fn resume_checked(&mut self, ticket: StripTicket) {
+        self.modal = None;
+        let paths = self.paths();
+        let action = ticket.action;
+        if ticket.file != paths.config || self.busy || self.bench_run.is_some() {
+            self.strip_grant = None;
+            self.modal = Some(Modal::Note { text: "상태가 변경되어 저장을 취소했습니다.".into() });
+            return;
+        }
+        self.checked = Some(ticket);
+        if action == 4 {
+            self.do_restore_last_good(&paths);
+        } else if let Some(kind) = strip_resume_kind(action) {
+            self.modal = Some(Modal::Confirm { kind });
+            self.confirm_ok();
+        } else {
+            self.do_save_only();
+        }
+        self.checked = None;
+    }
     fn open_base(&mut self) {
         let p = self.paths().base;
         open_in_explorer(&p);
@@ -1723,7 +1738,7 @@ impl Dash {
     fn open_preset_apply(&mut self, code: String) {
         if self.rows.is_empty() {
             self.modal = Some(Modal::Note {
-                text: "모델 목록이 비어 있어요.\n\n'경로 및 패키지'에서 Basalt 경로와 models 폴더를 확인해주세요.".into(),
+                text: "모델 목록이 비어 있어요.\n\n'경로 및 진단'에서 Basalt 경로와 models 폴더를 확인해주세요.".into(),
             });
             return;
         }
@@ -1952,7 +1967,7 @@ impl Dash {
         self.modal = Some(Modal::Restore { sel });
     }
 
-    // ---------------- v1.2 3단계: 로컬 측정 · 자동 최적화 · 복구 ----------------
+    // ---------------- v1.2 3단계: 로컬 측정 · 복구 ----------------
 
     fn bench_hist_path() -> std::path::PathBuf {
         basalt::personal_dir().join("bench-history.json")
@@ -1971,11 +1986,7 @@ impl Dash {
                 "다른 GUI 작업(서버 시작/중지)이 진행 중이에요 — 끝난 뒤 실행하세요.".into();
             return;
         }
-        let tool = if self.bench_tool == 1 {
-            bench::TOOL_PROBE
-        } else {
-            bench::TOOL_BENCH
-        };
+        let tool = bench::TOOL_BENCH;
         let model_rel = match self.rows.get(self.bench_model) {
             Some(r) => r.path.clone(),
             None => {
@@ -2029,7 +2040,7 @@ impl Dash {
         self.bench_pid = 0;
         self.bench_out = format!(
             "{} 준비 · 대상: {}\n명령: {}\n(모델 로딩에 몇 분 걸릴 수 있어요 — 로그에 진행이 표시됩니다)\n\n",
-            if tool == bench::TOOL_PROBE { "basalt-probe" } else { "basalt-bench" },
+            "basalt-bench",
             job.model_name,
             job.args_display.join(" ")
         );
@@ -2050,24 +2061,6 @@ impl Dash {
             f.store(true, Ordering::Relaxed);
             self.bench_out
                 .push_str("[GUI] 취소 요청 — 방금 시작한 측정 프로세스만 종료합니다…\n");
-        }
-    }
-
-    /// probe 제안을 편집 초안 self.cfg에만 반영한다. 파일 저장은 하지 않는다 —
-    /// '설정 저장'을 눌러야 디스크에 간다. 최악의 경우 '마지막 정상 설정 복원'으로 되돌린다.
-    fn apply_optimize(&mut self) {
-        let sugg = match &self.modal {
-            Some(Modal::Optimize { sugg }) => sugg.clone(),
-            _ => return,
-        };
-        self.modal = None;
-        let n = bench::apply_suggestions(&mut self.cfg, &sugg);
-        if n == 0 {
-            self.push_log("[GUI] 반영할 제안이 없어요 (또는 현재 값과 같아요).");
-        } else {
-            self.push_log(&format!(
-                "[GUI] 최적화 제안 {n}건을 편집 초안에 반영했습니다 (저장 전) · '설정 저장' 후 서버 재시작부터 적용 · 잘못되면 '마지막 정상 설정 복원'을 쓰세요"
-            ));
         }
     }
 
@@ -2102,9 +2095,11 @@ impl Dash {
 
     /// 고지(또는 고지 불필요 판정)를 통과한 뒤의 실제 복원.
     fn do_restore_last_good(&mut self, paths: &Paths) {
-        let Some(lg) = self.last_good.clone() else {
+        let Some(mut lg) = self.last_good.clone() else {
             return;
         };
+        normalize_config(&mut lg.value, &self.original);
+        if self.await_check(paths, &lg.value, 4) { return; }
         let res = if basalt::is_corrupted(paths) {
             basalt::recover_corrupted(paths, &lg.value).map(Some)
         } else {
@@ -2140,36 +2135,6 @@ impl Dash {
         let dir = basalt::personal_dir().join("bench-logs");
         let _ = std::fs::create_dir_all(&dir);
         open_in_explorer(&dir);
-    }
-
-    /// 최근 성공한 probe 이력에서 제안 목록을 꺼낸다 (최신 probe 성공 1건).
-    fn open_optimize_modal(&mut self) {
-        let Some(row) = self.rows.get(self.bench_model) else {
-            return;
-        };
-        let model = base_name(&row.path);
-        let gpu = self.bench_gpu.trim();
-        let key = bench::device_key(
-            self.hw.as_ref().map(|h| &h.spec),
-            if gpu.is_empty() { "0" } else { gpu },
-        );
-        let e = self.bench_hist.iter().rev().find(|e| {
-            e.ok()
-                && e.tool == bench::TOOL_PROBE
-                && !e.suggestions.is_empty()
-                && e.model.eq_ignore_ascii_case(model)
-                && !key.is_empty()
-                && e.gpu == key
-        });
-        match e {
-            Some(e) => {
-                let sugg = e.suggestions.clone();
-                self.modal = Some(Modal::Optimize { sugg });
-            }
-            None => {
-                self.bench_out = "선택한 모델과 같은 PC·GPU에서 확인된 probe 제안이 없습니다. 자동 감지 결과와 측정 이력을 확인하세요.".into();
-            }
-        }
     }
 
     /// Windows 기본 폴더 선택 대화상자(PowerShell) — 결과 채널은 tick()에서 줍는다.
@@ -2217,7 +2182,6 @@ impl Dash {
             Some(Field::Port) => Some(2),
             Some(Field::Ctx) => Some(3),
             Some(Field::Vram) => Some(4),
-            Some(Field::Req) => Some(5),
             Some(Field::Hermes) => Some(7),
             Some(Field::Preset) => Some(8),
             Some(Field::ManualGpu) => Some(9),
@@ -2238,7 +2202,6 @@ impl Dash {
             2 => Some(Field::Port),
             3 => Some(Field::Ctx),
             4 => Some(Field::Vram),
-            5 => Some(Field::Req),
             7 => Some(Field::Hermes),
             8 => Some(Field::Preset),
             9 => Some(Field::ManualGpu),
@@ -2284,6 +2247,9 @@ impl Dash {
         }
         // Esc는 항상 최우선: 모달 닫기 → 포커스 해제
         if ks.key == "escape" {
+            if matches!(self.modal, Some(Modal::Checking(_) | Modal::SaveWarning(..))) {
+                self.strip_grant = None;
+            }
             if self.modal.is_some() {
                 // v1.3.0 rc2 P0-a: 확인 모달 취소는 대기/발급된 주석 동의도 폐기한다 —
                 // 취소된 동의가 다음 저장에 몰래 쓰이는 경로 차단(수용 기준 '취소 시 폐기').
@@ -2316,6 +2282,7 @@ impl Dash {
                     self.commit_edit()
                 }
                 Some(Modal::Confirm { .. }) => self.confirm_ok(),
+                Some(Modal::Checking(_) | Modal::SaveWarning(..)) => (),
                 Some(Modal::Note { .. } | Modal::RawLog { .. }) => self.modal = None,
                 Some(Modal::PresetDetail { .. }) => self.modal = None,
                 Some(Modal::PresetApply { code, target }) => {
@@ -2326,8 +2293,7 @@ impl Dash {
                     let s = *sel;
                     self.restore_now(s);
                 }
-                // v1.2 3단계: 제안 초안 반영 / 마지막 정상 설정 복원 (모두 확인 모달 경유)
-                Some(Modal::Optimize { .. }) => self.apply_optimize(),
+
                 Some(Modal::LastGoodRestore) => self.restore_last_good(),
                 Some(Modal::Archive { idx }) => {
                     let i = *idx;
@@ -2338,7 +2304,6 @@ impl Dash {
                     Some(Field::Hermes) => {
                         self.apply_hermes();
                     }
-                    Some(Field::Req) => self.scan_deps(),
                     _ => {}
                 },
             }
@@ -2347,7 +2312,7 @@ impl Dash {
         if self.slot_of_focus().is_some() {
             if ks.key == "tab" && self.modal.is_none() {
                 let mut order: Vec<usize> = if self.tools_open {
-                    vec![1, 2, 3, 4, 0, 7, 5]
+                    vec![1, 2, 3, 4, 0, 7]
                 } else {
                     vec![1, 2, 3, 4]
                 };
@@ -2494,7 +2459,7 @@ impl Dash {
                                 "실행 완료 · 인식한 지표 없음. 원시 로그 보기에서 확인하세요."
                                     .into()
                             } else {
-                                "제안 확인 가능".into()
+                                "측정 이력에서 결과를 확인하세요.".into()
                             }
                         });
                         format!("성공 · {:.1}초 · {summary}", r.secs)
@@ -2883,10 +2848,27 @@ impl Dash {
                         }
                     }
                 }
-                Ev::Deps(msg, lines) => {
+                Ev::Version(base, enabled) => {
+                    if base == self.paths().base {
+                        self.diag_available = enabled;
+                        self.report = diagnostics::Report::note(if enabled { "환경 또는 설정을 검사하세요." } else { diagnostics::REQUIRED });
+                    }
+                }
+                Ev::Diagnosis(report) => {
                     self.scanning = false;
-                    self.deps_msg = msg;
-                    self.deps_lines = lines;
+                    self.report = report;
+                }
+                Ev::Checked(id, ticket, result) => {
+                    if matches!(self.modal, Some(Modal::Checking(n)) if id == n) {
+                        match result {
+                            Err(text) => {
+                                self.strip_grant = None;
+                                self.modal = Some(Modal::Note { text });
+                            }
+                            Ok(report) if report.errors => self.modal = Some(Modal::SaveWarning(ticket, report)),
+                            Ok(_) => self.resume_checked(ticket),
+                        }
+                    }
                 }
                 Ev::Hw(d) => {
                     self.hw = Some(d);
@@ -3096,7 +3078,7 @@ fn pbtn(
 }
 
 // ---------------- 실제 텍스트 입력 (v1.1) ----------------
-// 슬롯: 0=base 1=host 2=port 3=ctx 4=vram 5=req 6=모달(온도/별칭)
+// 슬롯: 0=base 1=host 2=port 3=ctx 4=vram 6=모달(온도/별칭)
 const SLOT_MODAL: usize = 6;
 const LOG_ROWS: usize = 8;
 
@@ -3588,7 +3570,7 @@ fn status_dot(up: bool) -> AnyElement {
 }
 
 // ---------------- v1.1.2: 도움말 (? 팝업 + 호버 툴팁) ----------------
-const HELP:&str="1. 모델 이름 왼쪽을 눌러 사용할 모델을 선택하세요.\n2. 별칭과 온도는 해당 값을 눌러 편집합니다.\n3. ‘서버 시작’은 설정을 저장한 뒤 서버를 실행합니다.\n4. 실행 중 변경한 설정은 ‘재시작’으로 적용하세요.\n\n‘경로 및 패키지’에서 Basalt와 Hermes 폴더를 지정할 수 있습니다.\nHermes는 별도 프로그램이며 연결 주소는 Hermes에서 설정합니다.\n창을 닫아도 실행 중인 서버는 유지됩니다.";
+const HELP:&str="1. 모델 이름 왼쪽을 눌러 사용할 모델을 선택하세요.\n2. 별칭과 온도는 해당 값을 눌러 편집합니다.\n3. ‘서버 시작’은 설정을 저장한 뒤 서버를 실행합니다.\n4. 실행 중 변경한 설정은 ‘재시작’으로 적용하세요.\n\n‘경로 및 진단’에서 Basalt와 Hermes 폴더를 지정할 수 있습니다.\nHermes는 별도 프로그램이며 연결 주소는 Hermes에서 설정합니다.\n창을 닫아도 실행 중인 서버는 유지됩니다.";
 
 struct TipView {
     text: SharedString,
@@ -3753,7 +3735,7 @@ impl Render for Dash {
                     .bg(col(pal().purple, 0.18))
                     .text_color(col(pal().purple, 1.0))
                     .rounded(px(6.0))
-                    .child("v1.3.1b"),
+                    .child("v1.3.1c"),
             )
             .child(status_dot(up))
             .child(
@@ -3942,7 +3924,7 @@ impl Render for Dash {
             ("◈", "프리셋", "목록"),
             ("✦", "스펙 추천", "추천"),
             ("↹", "벤치마크", "측정"),
-            ("⌸", "경로 및 패키지", "경로"),
+            ("⌸", "경로 및 진단", "경로"),
         ]
         .into_iter()
         .enumerate()
@@ -4248,91 +4230,23 @@ impl Render for Dash {
             );
         }
 
-        // 의존성 카드
-        let dep_children = if self.tools_open {
-            vec![
-                lb("Python 패키지 목록 경로 · 비우면 설치 폴더의 requirements.txt 사용"),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(field_box(
-                        "f-req",
-                        self.displayed_input(5),
-                        focus == Some(Field::Req),
-                        520.0,
-                        5,
-                        self.slot_handles[5].clone(),
-                        entity.clone(),
-                        cx.listener(move |this, _, window, _| {
-                            this.focus = Some(Field::Req);
-                            this.caret[5] = utf16len(&this.req);
-                            let h = this.slot_handles[5].clone();
-                            window.focus(&h);
-                        }),
-                    ))
-                    .child(btn(
-                        "b-rescan",
-                        "검사".into(),
-                        pal().accent,
-                        90.0,
-                        !self.scanning,
-                        cx.listener(|this, _, _, _| this.scan_deps()),
-                    ))
-                    .child(btn(
-                        "b-install",
-                        "설치".into(),
-                        pal().amber,
-                        90.0,
-                        !self.scanning,
-                        cx.listener(|this, _, _, _| this.install_deps()),
-                    ))
-                    .into_any_element(),
-                multiline(&self.deps_msg, 11.5, pal().text_sub, false),
-                {
-                    let dl = self.deps_lines.clone();
-                    let cell = |s: &String| {
-                        let c = if s.starts_with('\u{2714}') {
-                            pal().green
-                        } else if s.starts_with('\u{26a0}') {
-                            pal().amber
-                        } else {
-                            pal().red
-                        };
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(col(c, 1.0))
-                                    .child(s.clone()),
-                            )
-                            .into_any_element()
-                    };
-                    let col_of = |idx: Vec<usize>| -> AnyElement {
-                        let mut col = div().flex().flex_col().gap_px().flex_1().min_w_0();
-                        for i in idx {
-                            col = col.child(cell(&dl[i]));
-                        }
-                        col.into_any_element()
-                    };
-                    let left: Vec<usize> = (0..dl.len()).step_by(2).collect();
-                    let right: Vec<usize> = (1..dl.len()).step_by(2).collect();
-                    div()
-                        .flex()
-                        .gap_2()
-                        .w_full()
-                        .flex_shrink_0()
-                        .child(col_of(left))
-                        .when(!right.is_empty(), |d| d.child(col_of(right)))
-                        .into_any_element()
-                },
-            ]
-        } else {
-            Vec::new()
-        };
+        let mut diagnosis = Vec::new();
+        if self.tools_open {
+            let enabled = self.diag_available && !self.scanning;
+            let mut buttons = div().flex().gap_2();
+            for (id, label, doctor) in [("doctor", "진단 실행", true), ("config-check", "설정 검사", false)] {
+                buttons = buttons.child(div().id(id).when(!self.diag_available, |d| d.tooltip(tip(diagnostics::REQUIRED)))
+                    .child(btn(label, label.into(), pal().accent, 120., enabled,
+                        cx.listener(move |this, _, _, _| this.diagnose(doctor)))));
+            }
+            diagnosis.push(buttons.into_any_element());
+            diagnosis.push(multiline(&self.report.header, 12., pal().text_sub, false));
+            for (key, message) in &self.report.rows {
+                diagnosis.push(div().flex().gap_2().w_full()
+                    .child(div().w(px(165.)).flex_shrink_0().child(multiline(key, 12., pal().accent, false)))
+                    .child(div().flex_1().min_w_0().child(multiline(message, 12., pal().text_sub, false))).into_any_element());
+            }
+        }
 
         // 서버 설정 카드
         let cfg_children = vec![div()
@@ -5259,40 +5173,23 @@ impl Render for Dash {
                     ],
                 )
             }
-            // v1.2 3단계: 최적화 제안 확인 (초안 반영 직전) — 변경 전후를 전부 보여준다
-            Modal::Optimize { sugg } => {
-                let plan = bench::plan_suggestions(&self.cfg, sugg.as_slice());
-                let mut body: Vec<AnyElement> = vec![lb(
-                    "모든 모델에 적용되는 공통 엔진 설정입니다. 모델별 지정값이 우선합니다. 저장 후 서버를 재시작하면 적용됩니다.",
-                )];
-                if plan.is_empty() {
-                    body.push(multiline(
-                        "반영할 제안이 없어요 (허용 목록 밖이거나 현재 값과 같아요).",
-                        12.0,
-                        pal().amber,
-                        false,
-                    ));
-                }
-                for (k, old, new) in plan.iter().take(12) {
-                    body.push(lb(&format!("engine.{k}: {old} → {new}")));
-                }
-                if sugg.len() > plan.len() {
-                    body.push(lb(&format!(
-                        "(제안 {}건 중 {}건만 반영 가능 — 나머지는 허용 목록 밖이에요)",
-                        sugg.len(),
-                        plan.len()
-                    )));
-                }
-                modal_card(
-                    &format!("최적화 제안 반영 · {}건", plan.len()),
-                    pal().purple,
-                    body,
-                    vec![
-                        btn("m-op-cancel", "취소".into(), pal().text_sub, 90.0, true, cx.listener(|this, _, _, _| this.modal = None)),
-                        btn("m-op-ok", "초안에 반영".into(), pal().purple, 130.0, !plan.is_empty(), cx.listener(|this, _, _, _| this.apply_optimize())),
-                    ],
-                )
-            }
+            Modal::Checking(_) => modal_card("설정 검사 중…", pal().accent, vec![lb("저장할 내용을 확인하고 있습니다.")], vec![
+                btn("cancel-check", "취소".into(), pal().text_sub, 90., true, cx.listener(|this, _, _, _| {
+                    this.modal = None;
+                    this.strip_grant = None;
+                })),
+            ]),
+            Modal::SaveWarning(_, report) => modal_card("저장 전에 확인", pal().amber,
+                report.rows.iter().map(|(path, message)| multiline(&format!("{path} | {message}"), 12., pal().text_sub, false)).collect(),
+                vec![
+                    btn("cancel-save", "취소".into(), pal().text_sub, 90., true, cx.listener(|this, _, _, _| {
+                        this.modal = None;
+                        this.strip_grant = None;
+                    })),
+                    btn("continue-save", "오류 무시하고 진행".into(), pal().amber, 170., true, cx.listener(|this, _, _, _| {
+                        if let Some(Modal::SaveWarning(ticket, _)) = this.modal.take() { this.resume_checked(ticket); }
+                    })),
+                ]),
             // v1.2 3단계: 마지막 정상 설정 복귀 확인
             Modal::LastGoodRestore => {
                 let mut body: Vec<AnyElement> = match &self.last_good {
@@ -6133,17 +6030,11 @@ impl Render for Dash {
             ch
         };
 
-        // v1.2 3단계: 로컬 측정 · 자동 최적화 · 복구 카드 (접이식 — '벤치마크·복구' 버튼)
+        // v1.2 3단계: 로컬 측정 · 복구 카드 (접이식 — '벤치마크·복구' 버튼)
         let bench_children: Vec<AnyElement> = if !self.bench_open {
             Vec::new()
         } else {
             let mut ch: Vec<AnyElement> = Vec::new();
-            // 1행: 도구 토글 + 대상 모델 순환
-            let tool_lbl = if self.bench_tool == 1 {
-                "도구: basalt-probe · 제안".into()
-            } else {
-                "도구: basalt-bench · 속도".into()
-            };
             let model_lbl = self
                 .rows
                 .get(self.bench_model)
@@ -6155,14 +6046,6 @@ impl Render for Dash {
                     .items_center()
                     .gap_2()
                     .flex_shrink_0()
-                    .child(btn(
-                        "b-btool",
-                        tool_lbl,
-                        if self.bench_tool == 1 { pal().purple } else { pal().accent },
-                        245.0,
-                        true,
-                        cx.listener(|this, _, _, _| this.bench_tool = (this.bench_tool + 1) % 2),
-                    ))
                     .child(btn(
                         "b-bmodel",
                         model_lbl,
@@ -6177,11 +6060,7 @@ impl Render for Dash {
                     ))
                     .into_any_element(),
             );
-            ch.push(lb(if self.bench_tool == 1 {
-                "probe는 엔진 옵션을 제안합니다. 적용하기 전에 변경 내용을 확인하세요. 속도 측정은 bench를 선택하세요."
-            } else {
-                "측정은 별도 엔진을 사용합니다. 서버를 먼저 중지하세요. 결과는 이 PC에만 저장됩니다."
-            }));
+            ch.push(lb("basalt-bench는 별도 엔진을 사용합니다. 서버를 먼저 중지하세요. 결과는 이 PC에만 저장됩니다."));
             // 2행: 엔진 플래그 ('--' 이후 · 문서에 있는 것만)
             ch.push(
                 div()
@@ -6264,8 +6143,8 @@ impl Render for Dash {
                     ))
                     .into_any_element(),
             );
-            ch.push(lb("GPU·모드는 비우면 자동 (예: 0 또는 0,1 · 모드: peer / split). 엔진 플래그는 문서(docs/configuration·docs/probe)에 있는 것만 허용되고 시크릿·경로 탈출은 거부돼요."));
-            // 4행: 실행 / 취소 / 로그 / 제안 반영
+            ch.push(lb("GPU·모드는 비우면 자동 (예: 0 또는 0,1 · 모드: peer / split). 엔진 플래그는 문서(docs/configuration)에 있는 것만 허용되고 시크릿·경로 탈출은 거부돼요."));
+            // 4행: 실행 / 취소 / 로그
             ch.push(
                 div()
                     .flex()
@@ -6305,14 +6184,6 @@ impl Render for Dash {
                         124.0,
                         true,
                         cx.listener(|this, _, _, _| this.open_bench_logs()),
-                    ))
-                    .child(btn(
-                        "b-bopt",
-                        "probe 제안 반영…".into(),
-                        pal().purple,
-                        165.0,
-                        !busy,
-                        cx.listener(|this, _, _, _| this.open_optimize_modal()),
                     ))
                     .into_any_element(),
             );
@@ -6452,7 +6323,7 @@ impl Render for Dash {
                     ))
                     .into_any_element(),
             );
-            ch.push(lb("복원은 현재 상태를 백업/보존한 뒤 되돌리고, 제안은 '설정 저장' 전까지 편집 초안에만 반영됩니다. 모든 조치는 확인 모달을 거쳐요."));
+            ch.push(lb("복원은 확인 후 현재 상태를 백업하고 마지막 정상 설정으로 되돌립니다."));
             ch
         };
 
@@ -6474,14 +6345,8 @@ impl Render for Dash {
             .child(header)
             .children(ctl_children)
             .when(self.tools_open, |d| {
-                d.child(
-                    card_body(
-                        "경로 및 패키지".into(),
-                        tools.into_iter().chain(dep_children).collect(),
-                    )
-                    .w_full()
-                    .max_w(px(1440.)),
-                )
+                d.child(card_body("경로".into(), tools).w_full().max_w(px(1440.)))
+                    .child(card_body("진단".into(), diagnosis).w_full().max_w(px(1440.)))
             })
             .when(self.preset_open, |d| {
                 d.child(
@@ -6502,7 +6367,7 @@ impl Render for Dash {
             })
             .when(self.bench_open, |d| {
                 d.child(
-                    card_body("벤치마크 · 최적화 · 복구".into(), bench_children)
+                    card_body("벤치마크 · 복구".into(), bench_children)
                         .w_full()
                         .max_w(px(1440.)),
                 )
@@ -6565,7 +6430,7 @@ fn main() {
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Basalt 서버 관리자 v1.3.1b")),
+                    title: Some(SharedString::from("Basalt 서버 관리자 v1.3.1c")),
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(980.0), px(680.0))),
